@@ -116,7 +116,7 @@ class Config:
     # T-091: общая модель на открытых текстах (Tatoeba и др.) подсказывает, когда своя молчит; файл — pub_model_path
     pub_fallback: bool = False
     pub_model: str = ""             # путь к .pkl общей модели; пусто — %USERPROFILE%\.halfword\pub_model.pkl
-    pub_min_conf_word: float = 0.6  # свои пороги общего уровня: сетка на стенде, выбор pub_all_k5 0.6/0.6 (D-048)
+    pub_min_conf_word: float = 0.6  # свои пороги общего уровня: сетка на стенде, выбор чистая модель clean_k8 0.6/0.6 (D-048)
     pub_min_conf_next: float = 0.6
     pub_min_support: int = 2
     # «ghbdtn» → «привет»: off — не трогать, suggest — плашка ⇄ и Tab, auto — исправлять самому на разделителе
