@@ -635,6 +635,10 @@ def build_status(app) -> dict:
     st = {"enabled": bool(app.shared.enabled), "cfg_enabled": bool(getattr(app.cfg, "enabled", True)),
           "pause_until": getattr(app, "pause_until", 0.0) or 0.0,
           "llm_enabled": bool(app.cfg.llm_enabled), "llm_status": app._llm_status(),
+          # общая модель (T-091): включена ли, состояние (off/loading/on/missing), есть ли файл
+          "pub_enabled": bool(getattr(app.cfg, "pub_fallback", False)),
+          "pub_state": getattr(app, "_pub_state", lambda: "off")(),
+          "pub_available": bool(hasattr(app, "_toggle_pub") and C.pub_model_path(app.cfg).exists()),
           "llm_ready": bool(getattr(llm, "ready", False)), "llm_ms": round(getattr(llm, "last_ms", 0) or 0),
           "on_ac": bool(getattr(app, "on_ac", True)), "llm_only_on_ac": bool(app.cfg.llm_only_on_ac),
           # ИИ-модель скачана? идёт загрузка («llama.cpp 42%»)? — для «Начала работы» и кнопки установки
@@ -810,6 +814,16 @@ class PanelServer:
             def f():
                 if bool(app.cfg.llm_enabled) != on:
                     app._toggle_llm()
+                return build_status(app)
+            return call_main(app, f)
+        if path == "/api/pub":
+            on = _flag(body)
+
+            def f():
+                if not hasattr(app, "_toggle_pub"):
+                    raise PanelError("общая модель недоступна в этой сборке", 501)
+                if bool(app.cfg.pub_fallback) != on:
+                    app._toggle_pub()
                 return build_status(app)
             return call_main(app, f)
         if path == "/api/llm/install":

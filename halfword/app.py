@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import gc
 import hashlib
 import json
 import logging
@@ -275,6 +276,24 @@ class App:
             self.cmds.put(lambda: self._set_pub(pub, seq))
 
         threading.Thread(target=work, daemon=True, name="pub-load").start()
+
+    def _toggle_pub(self):
+        """Общая модель (трей, панель): выключение освобождает память, включение читает файл в потоке."""
+        self.cfg.pub_fallback = not self.cfg.pub_fallback
+        self.cfg.save()
+        self._sync_pub()
+        if not self.cfg.pub_fallback:
+            gc.collect()
+        log.info("общая модель %s", "включена" if self.cfg.pub_fallback else "выключена")
+        self._refresh_tray()
+
+    def _pub_state(self) -> str:
+        """off — выключена, loading — грузится, on — работает, missing — включена, но файла нет."""
+        if not getattr(self.cfg, "pub_fallback", False):
+            return "off"
+        if getattr(self, "_pub_path", None) is None:
+            return "missing"
+        return "on" if getattr(self.predictor, "pub", None) is not None else "loading"
 
     def _set_pub(self, pub: Predictor, seq: int):
         if seq != self._pub_seq:
@@ -1363,7 +1382,7 @@ class App:
         """Всё, из чего собраны подписи меню: pystray на Windows перестраивает меню только по update_menu()."""
         return (self._state_line(), self._llm_status(),
                 self.trainer.state["running"] and self._train_status(),
-                self.typed_exe, self.llm.available, self.llm_installing, self.cfg.llm_enabled)
+                self.typed_exe, self.llm.available, self.llm_installing, self.cfg.llm_enabled, self._pub_state())
 
     def _refresh_tray(self):
         """Иконку, подсказку и меню трогаем только при смене состояния."""
@@ -1510,6 +1529,9 @@ class App:
             SEP,
             M("ИИ-подсказки ✦", put(self._toggle_llm), checked=lambda _: self.cfg.llm_enabled,
               visible=lambda _: self.llm.available),
+            M(lambda _: "Общая модель (загружается…)" if self._pub_state() == "loading" else "Общая модель",
+              put(self._toggle_pub), checked=lambda _: self._pub_state() != "off",
+              visible=lambda _: self._pub_state() != "off" or C.pub_model_path(self.cfg).exists()),
             M("Установить ИИ-модель…", put(self._install_llm),
               visible=lambda _: not self.llm.available and not self.llm_installing),
             M("Переобучить сейчас", put(self._retrain), visible=lambda _: not self.trainer.state["running"]),

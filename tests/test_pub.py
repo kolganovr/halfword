@@ -133,6 +133,46 @@ class AppPubTest(unittest.TestCase):
             me._sync_pub()
         self.assertIsNone(me.predictor.pub)
 
+    def test_toggle_from_tray_and_panel(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "pub.pkl"
+            BaseModel.train(PUB).save(path)
+            me = self.app(path)
+            me.cfg.save = lambda: None
+            me._refresh_tray = lambda: None
+            self.assertEqual(me._pub_state(), "off")
+            me._toggle_pub()                       # включили: файл читается в потоке
+            self.assertEqual(me._pub_state(), "loading")
+            self.drain(me)
+            self.assertEqual(me._pub_state(), "on")
+            me._toggle_pub()                       # выключили: модель отпущена
+            self.assertEqual(me._pub_state(), "off")
+            self.assertIsNone(me.predictor.pub)
+
+    def test_state_missing_file(self):
+        me = self.app(Path(tempfile.gettempdir()) / "нет-такой-модели.pkl")
+        me.cfg.pub_fallback = True
+        with self.assertLogs("halfword", "WARNING"):
+            me._sync_pub()
+        self.assertEqual(me._pub_state(), "missing")
+
+
+class UsagePubTest(unittest.TestCase):
+    def row(self, lvl, out):
+        return dict(t=1, app="a.exe", src="ngram", pos="word", words=1, chars=4, out=out, match=4 if out == "accepted" else 0,
+                    acc=4 if out == "accepted" else 0, keys=1, vis=100, gap=300, idle=0, conf=0.7, lvl=lvl, plen=2)
+
+    def test_report_and_summary_split_pub(self):
+        from halfword import usage as U
+        rows = [self.row("pub", "accepted"), self.row("pub", "typed"), self.row("tri", "accepted")]
+        text = U.report(rows)
+        self.assertIn("Общая модель против своих n-грамм", text)
+        self.assertIn("общая модель", text)
+        s = U.summary(rows)
+        self.assertEqual(s["pub"]["n"], 2)
+        self.assertEqual(s["pub"]["accepted"], 1)
+        self.assertIsNone(U.summary([self.row("tri", "accepted")])["pub"])
+
 
 if __name__ == "__main__":
     unittest.main()

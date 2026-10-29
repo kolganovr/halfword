@@ -267,6 +267,11 @@ async function overview() {
   const llmBox = switchBox("LLM ✦ — продолжение фразы", st.llm_enabled, async on => {
     const d = await act("/api/llm", { on }); if (d) paint(d); else llmBox[1].checked = !on;
   });
+  const pubBox = switchBox("Общая модель — когда своя молчит", st.pub_enabled, async on => {
+    const d = await act("/api/pub", { on }, on ? "Общая модель включена" : "Общая модель выключена, память освобождена");
+    if (d) paint(d); else pubBox[1].checked = !on;
+  });
+  pubBox[0].style.display = st.pub_available || st.pub_enabled ? "" : "none";
   const pauseRow = h("div", { class: "sys-row" }), exeRow = h("div", { class: "sys-row" });
   const layRow = h("div", { class: "sys-row" });
   layRow.style.display = "none";  // только когда исправление раскладки включено, но не работает
@@ -278,7 +283,8 @@ async function overview() {
   }
   function paint(s) {
     status = s;
-    enBox[1].checked = s.enabled; llmBox[1].checked = s.llm_enabled;
+    enBox[1].checked = s.enabled; llmBox[1].checked = s.llm_enabled; pubBox[1].checked = s.pub_enabled;
+    pubBox[0].style.display = s.pub_available || s.pub_enabled ? "" : "none";
     acceptKey.textContent = s.key;
     llmText.textContent = [s.llm_status, s.llm_only_on_ac || !s.on_ac ? (s.on_ac ? "от сети" : "от батареи") : null,
       s.llm_ready && s.llm_ms ? `ответ ≈ ${num(s.llm_ms)} мс` : null].filter(Boolean).join(" · ");
@@ -424,7 +430,7 @@ async function overview() {
   put(view,
     startBox,
     h("div", { class: "split" }, hero,
-      h("div", { class: "panel sys" }, h("div", { class: "label" }, "система"), enBox[0], llmBox[0],
+      h("div", { class: "panel sys" }, h("div", { class: "label" }, "система"), enBox[0], llmBox[0], pubBox[0],
         h("div", { class: "sys-rows" }, pauseRow, layRow, exeRow), h("div", { class: "sys-foot" }, llmText))),
     sec("По дням, 30 дней", segmented(METRICS, metric, v => { metric = v; drawChart(); }, "Показатель графика"), chart),
     ov.d30.typed || ov.d30.shown ? sec("Периоды", "принято / показано", periods) : null,

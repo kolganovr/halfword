@@ -540,6 +540,14 @@ def report(rows: list[dict]) -> str:
             if not g or (pos and len(g) < 3):
                 continue
             out.append(_line("всего" if pos is None else POS_NAMES[pos], g))
+    pub = [r for r in rows if r["src"] == "ngram" and r.get("lvl") == "pub"]
+    if pub:  # T-091: общая модель подсказывала, когда своя молчала (уровень записан в lvl)
+        own = [r for r in rows if r["src"] == "ngram" and r.get("lvl") != "pub"]
+        out.append("\nОбщая модель против своих n-грамм (запасной уровень, T-091)")
+        out.append(head)
+        out.append(_line("общая модель", pub))
+        if own:
+            out.append(_line("своя n-грамма", own))
     # не заметил: напечатал совпадающее руками, пока плашка была видна
     hand = [r for r in rows if r["out"] in ("typed", "diverged") and r["match"] >= 4]
     if hand:
@@ -655,4 +663,5 @@ def summary(rows: list[dict]) -> dict:
                 hand=dict(n=len(hand), fast=fast, fast_share=fast / len(hand) if hand else 0.0,
                           by_src=dict(Counter(r["src"] for r in hand))),
                 late=dict(n=len(late), avg_chars=round(sum(r["match"] - r["acc"] for r in late) / len(late), 1) if late else 0.0),
-                miss=miss, fix=fix, apps=sorted(apps.values(), key=lambda a: -a["n"])[:15])
+                miss=miss, fix=fix, apps=sorted(apps.values(), key=lambda a: -a["n"])[:15],
+                pub=_group(pub_rows) if (pub_rows := [r for r in rows if r["src"] == "ngram" and r.get("lvl") == "pub"]) else None)
