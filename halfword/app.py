@@ -212,6 +212,9 @@ class App:
         self._menu_key = None
         self._pair_check = 0.0
         self._init_layout()
+        self._pub_seq = 0        # какая загрузка общей модели последняя
+        self._pub_path = None    # файл общей модели, загруженной или грузящейся сейчас (None — выключена)
+        self._sync_pub()
 
     def _apply_predictor_cfg(self):
         """Пороги и переключатели предсказателя из config (при запуске и после правки в панели)."""
@@ -229,8 +232,55 @@ class App:
             self.shared.layout_hotkey = getattr(cfg, "layout_hotkey", "none")
         p.snippets = {k.lower(): v for k, v in cfg.snippets.items()}
         p.banned = {w.lower() for w in cfg.banned_words}
+        if p.pub is not None:
+            self._apply_pub_cfg(p.pub)
         if hasattr(self, "layout"):
             self._update_gate()
+        if hasattr(self, "_pub_path"):
+            self._sync_pub()
+
+    # --- общая модель (T-091): запасной уровень, когда своя молчит ---
+    def _apply_pub_cfg(self, pub: Predictor):
+        """Пороги общего уровня — свои, остальное как у своей модели."""
+        cfg, p = self.cfg, self.predictor
+        pub.min_conf_word, pub.min_conf_next = cfg.pub_min_conf_word, cfg.pub_min_conf_next
+        pub.min_support = cfg.pub_min_support
+        pub.short_penalty, pub.min_insert, pub.next_min_tri = p.short_penalty, p.min_insert, p.next_min_tri
+        pub.doc_weight, pub.banned = p.doc_weight, p.banned
+
+    def _sync_pub(self):
+        """Включить, выключить или сменить общую модель по настройкам; файл читается в потоке."""
+        path = C.pub_model_path(self.cfg) if self.cfg.pub_fallback else None
+        if path is not None and not path.exists():
+            if self._pub_path != path:
+                log.warning("общая модель включена, но файла нет: %s", path)
+            path = None
+        if path == self._pub_path:
+            return
+        self._pub_path = path
+        self._pub_seq += 1
+        seq = self._pub_seq
+        if path is None:
+            self.predictor.pub = None
+            return
+
+        def work():
+            t0 = time.perf_counter()
+            try:
+                pub = Predictor(BaseModel.load(path), self.predictor.user)  # тот же UserModel: учится один раз
+            except Exception:
+                log.exception("не загрузил общую модель %s", path)
+                return
+            log.info("общая модель загружена за %.1f с: %s слов", time.perf_counter() - t0, f"{len(pub.base.uni):,}")
+            self.cmds.put(lambda: self._set_pub(pub, seq))
+
+        threading.Thread(target=work, daemon=True, name="pub-load").start()
+
+    def _set_pub(self, pub: Predictor, seq: int):
+        if seq != self._pub_seq:
+            return  # настройку успели поменять
+        self._apply_pub_cfg(pub)
+        self.predictor.pub = pub
 
     def _load_base(self) -> BaseModel:
         """Модель с диска; нет или битая — пустая, а обучение идёт в отдельном процессе."""

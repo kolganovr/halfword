@@ -195,10 +195,35 @@ def make_predictor(base: BaseModel, cfg, overrides: dict | None = None) -> Predi
     p.morph_bonus = cfg.morph_bonus
     p.banned = {w.lower() for w in cfg.banned_words}
     for k, v in (overrides or {}).items():
+        if k.startswith("pub."):
+            continue
         if not hasattr(p, k):
             raise SystemExit(f"у Predictor нет атрибута {k}")
         setattr(p, k, v)
+    if getattr(cfg, "pub_fallback", False):  # T-091: общая модель запасным уровнем — как в приложении
+        q = Predictor(_pub_base(C.pub_model_path(cfg)), p.user)
+        q.min_conf_word, q.min_conf_next, q.min_support = cfg.pub_min_conf_word, cfg.pub_min_conf_next, cfg.pub_min_support
+        q.short_penalty, q.min_insert, q.next_min_tri = p.short_penalty, p.min_insert, p.next_min_tri
+        q.doc_weight, q.banned = p.doc_weight, p.banned
+        for k, v in (overrides or {}).items():
+            if k.startswith("pub."):
+                if not hasattr(q, k[4:]):
+                    raise SystemExit(f"у Predictor нет атрибута {k[4:]}")
+                setattr(q, k[4:], v)
+        p.pub = q
     return p
+
+
+_PUB: dict = {}  # файл общей модели → BaseModel (грузится раз на процесс)
+
+
+def _pub_base(path: Path) -> BaseModel:
+    key = str(path)
+    if key not in _PUB:
+        if not path.exists():
+            raise SystemExit(f"нет файла общей модели: {path}")
+        _PUB[key] = BaseModel.load(path)
+    return _PUB[key]
 
 
 def _pct(xs: list[float], q: float) -> float:
@@ -408,9 +433,13 @@ def main(argv=None):
     ap.add_argument("--speed", action="store_true")
     ap.add_argument("--noise", type=float, default=0.0, help="доля слов с синтетическими опечатками в проверочном тексте")
     ap.add_argument("--noise-seed", type=int, default=N.SEED, help="зерно шума")
+    ap.add_argument("--pub", help="T-091: файл общей модели (.pkl) запасным уровнем; пороги — pub_* из config, "
+                                  "--set pub.<атрибут>=значение")
     ap.add_argument("--baseline", help="путь к базе (по умолчанию data/ или tests/fixtures для --synthetic)")
     a = ap.parse_args(argv)
     cfg = _load_cfg(a.synthetic)
+    if a.pub:
+        cfg.pub_fallback, cfg.pub_model = True, a.pub
     overrides, topts = _parse_sets(a.set), _parse_sets(a.train)
 
     if a.speed:
@@ -462,7 +491,7 @@ def main(argv=None):
     if worse:
         print("ХУЖЕ базы сверх допуска")
         return 1
-    if better and not overrides and not topts:
+    if better and not overrides and not topts and not a.pub:
         save_baseline(res, path, cfg)
         print("лучше базы — база обновлена")
     return 0

@@ -327,6 +327,9 @@ class Predictor:
         self.layout_fix = False       # подсказка при не той раскладке
         self.layout: LayoutDetector | None = None  # детектор раскладки; пока грузится или нет раскладок — старое правило
         self.snippets: dict[str, str] = {}  # сокращение (нижний регистр) → текст
+        # T-091: предсказатель на общей модели (открытые корпуса) со своими порогами и тем же UserModel —
+        # подсказывает, только когда своя модель молчит (стенд: +2…+4 п.п. экономии); None — выключено
+        self.pub: Predictor | None = None
         self._doc_key = None
         self._doc_uni: Counter = Counter()
         self._doc_bi: dict[str, Counter] = {}
@@ -660,6 +663,10 @@ class Predictor:
         s = self._complete(c2, c1, prefix, sent_start)
         if s is None and self.typo_penalty > 0 and len(prefix) >= self.typo_min_prefix:
             s = self._typo_fix(c2, c1, prefix, sent_start)
+        if s is None and self.pub is not None:
+            s = self.pub.suggest(text, "")
+            if s is not None and s.level in ("tri", "uni", "stem"):
+                s.level = "pub"
         return s
 
     def _typo_fix(self, c2: str, c1: str, prefix: str, sent_start: bool) -> Suggestion | None:

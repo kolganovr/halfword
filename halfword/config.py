@@ -19,6 +19,12 @@ PREDICTOR_KEYS = ("min_conf_word", "min_conf_next", "min_support", "short_penalt
 TEXTS_DIR = DATA_DIR / "texts"          # сюда можно просто положить свои .txt и .md
 TELEGRAM_DIR = DATA_DIR / "telegram"    # сюда класть папку экспорта Telegram (result.json)
 CLAUDE_DIR = Path.home() / ".claude" / "projects"  # сообщения пользователя в Claude Code
+PUB_MODEL = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".halfword" / "pub_model.pkl"  # не личное
+
+
+def pub_model_path(cfg: "Config") -> Path:
+    """Файл общей модели (T-091): из настройки pub_model или по умолчанию в %USERPROFILE%/.halfword."""
+    return Path(os.path.expandvars(cfg.pub_model)).expanduser() if cfg.pub_model else PUB_MODEL
 
 
 def text_roots(cfg: "Config") -> list[Path]:
@@ -107,6 +113,12 @@ class Config:
     fast_min_insert: int = 4        # на быстром наборе показывать только подсказки не короче
     morph_bonus: float = 0.0        # T-083: согласование формы слова с левым контекстом (pymorphy3); 0 — выключено
     doc_cache: bool = False         # слова и пары из текущего поля с повышенным весом (+0.1 п.п.)
+    # T-091: общая модель на открытых текстах (Tatoeba и др.) подсказывает, когда своя молчит; файл — pub_model_path
+    pub_fallback: bool = False
+    pub_model: str = ""             # путь к .pkl общей модели; пусто — %USERPROFILE%\.halfword\pub_model.pkl
+    pub_min_conf_word: float = 0.5  # свои пороги общего уровня (сетка на стенде, D-048)
+    pub_min_conf_next: float = 0.5
+    pub_min_support: int = 2
     # «ghbdtn» → «привет»: off — не трогать, suggest — плашка ⇄ и Tab, auto — исправлять самому на разделителе
     layout_mode: str = "suggest"
     layout_hotkey: str = "pause"            # ручной перевод слова или выделения: pause | scroll_lock | double_shift | none
