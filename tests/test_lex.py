@@ -14,7 +14,7 @@ EN = {"understand": 5.0, "under": 5.5, "underground": 3.5, "brought": 4.5, "brow
 def make(**kw):
     p = Predictor(BaseModel.train(OWN), UserModel())
     p.lexicons = (Lexicon(RU), Lexicon(EN))
-    p.lex_weight, p.lex_min_conf = 1.0, 0.3
+    p.lex_weight, p.lex_min_conf, p.lex_stem = 1.0, 0.3, False
     for k, v in kw.items():
         setattr(p, k, v)
     return p
@@ -36,11 +36,9 @@ class LexBestTest(unittest.TestCase):
 
 
 class LexLevelTest(unittest.TestCase):
-    def test_off_by_default(self):
-        p = Predictor(BaseModel.train(OWN), UserModel())
-        p.lexicons = (Lexicon(RU), Lexicon(EN))
-        self.assertEqual(p.lex_weight, 0.0)
-        self.assertIsNone(p.suggest("новый докум"))
+    def test_switch_and_no_lexicons(self):
+        self.assertIsNone(make(lex_weight=0.0).suggest("новый докум"))
+        self.assertIsNone(make(lexicons=None).suggest("новый докум"))
 
     def test_completes_unknown_word(self):
         s = make().suggest("новый докум")
@@ -66,7 +64,7 @@ class LexLevelTest(unittest.TestCase):
     def test_yo_from_own_texts(self):
         p = Predictor(BaseModel.train(["Ещё раз и ещё раз. Ещё немного."] * 3), UserModel())
         p.lexicons = (Lexicon(RU), Lexicon(EN))
-        p.lex_weight, p.lex_min_conf, p.lex_min_prefix = 1.0, 0.3, 2
+        p.lex_weight, p.lex_min_conf, p.lex_min_prefix, p.lex_stem = 1.0, 0.3, 2, False
         p.min_conf_word, p.min_insert = 2.0, 1  # своя модель молчит
         self.assertEqual(p.suggest("и ещ").word, "ещё")
 

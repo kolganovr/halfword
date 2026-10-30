@@ -32,6 +32,7 @@ from pathlib import Path
 from . import config as C
 from .corpus import claude_messages, iter_telegram, read_text_file, telegram_messages, text_files
 from . import noise as N
+from . import typo
 from .evaluate import simulate
 from .model import BaseModel, Predictor, UserModel
 from .trainer import is_holdout
@@ -194,6 +195,7 @@ def make_predictor(base: BaseModel, cfg, overrides: dict | None = None) -> Predi
     p.doc_weight = 3.0 if cfg.doc_cache else 0.0
     p.morph_bonus = cfg.morph_bonus
     p.banned = {w.lower() for w in cfg.banned_words}
+    p.lexicons = typo.default_lexicons()  # в приложении — словари детектора раскладки
     for k, v in (overrides or {}).items():
         if k.startswith("pub."):
             continue

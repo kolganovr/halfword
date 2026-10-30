@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import bisect
+from array import array
 import heapq
 import os
 import json
@@ -74,7 +75,7 @@ def lex_best(lex, prefix: str, banned: set[str] = frozenset(), top: int = 8) -> 
     началом, по убыванию."""
     cum = getattr(lex, "_cum", None)
     if cum is None:  # накопленные частоты 10^zipf: масса слов с началом — разность двух чисел
-        cum = lex._cum = [0.0, *accumulate(10 ** (z / 100) for z in lex.z)]
+        cum = lex._cum = array("d", accumulate((10 ** (z / 100) for z in lex.z), initial=0.0))
     lo = bisect.bisect_left(lex.sorted, prefix)
     hi = bisect.bisect_left(lex.sorted, prefix + "￿", lo)
     mass = cum[hi] - cum[lo]
@@ -368,14 +369,15 @@ class Predictor:
         # подсказывает, только когда своя модель молчит (стенд: +2…+4 п.п. экономии); None — выключено
         self.pub: Predictor | None = None
         # частотный словарь языка (wordfreq из lexicon/): дописать слово, которого нет ни в своих текстах, ни в общей
-        # модели; уверенность — доля самого частого слова среди слов словаря с этим началом. 0 — выключено
-        self.lex_weight = 0.0         # множитель уверенности словаря
+        # модели; уверенность — доля самого частого слова среди слов словаря с этим началом. Подобрано на стенде
+        # (оба окна, с шумом и без, с общей моделью и без); lex_weight 0 — выключено
+        self.lex_weight = 1.0         # множитель уверенности словаря
         self.lex_min_prefix = 3       # дописывать начало не короче стольких букв
         self.lex_min_conf = 0.5       # порог показа (после множителя)
         self.lex_unknown_only = False  # только если ни одно слово своей модели не начинается так
         self.lex_before_pub = False   # спрашивать словарь раньше общей модели
-        self.lex_stem = False         # нет явного лидера — дописать общую основу частых слов (библ → библиотек)
-        self.lexicons: tuple | None = None  # (ru, en) — Lexicon; None — общие словари процесса (typo.default_lexicons)
+        self.lex_stem = True          # нет явного лидера — дописать общую основу частых слов (библ → библиотек)
+        self.lexicons: tuple | None = None  # (ru, en) — Lexicon (в приложении — словари детектора раскладки); None — молчит
         self._lex_cache: dict[str, list[tuple[str, float]]] = {}
         self._doc_key = None
         self._doc_uni: Counter = Counter()
@@ -718,13 +720,14 @@ class Predictor:
         s = self._complete(c2, c1, prefix, sent_start)
         if s is None and self.typo_penalty > 0 and len(prefix) >= self.typo_min_prefix:
             s = self._typo_fix(c2, c1, prefix, sent_start)
-        if s is None and self.lex_weight > 0 and self.lex_before_pub and prefix:
+        lex = self.lex_weight > 0 and self.lexicons is not None and prefix
+        if s is None and lex and self.lex_before_pub:
             s = self._lex(prefix, sent_start)
         if s is None and self.pub is not None:
             s = self.pub.suggest(text, "")
             if s is not None and s.level in ("tri", "uni", "stem"):
                 s.level = "pub"
-        if s is None and self.lex_weight > 0 and not self.lex_before_pub and prefix:
+        if s is None and lex and not self.lex_before_pub:
             s = self._lex(prefix, sent_start)
         return s
 
@@ -741,7 +744,7 @@ class Predictor:
         if low not in self._lex_cache:
             if len(self._lex_cache) > 5000:
                 self._lex_cache.clear()
-            lexs = self.lexicons or typo.default_lexicons()
+            lexs = self.lexicons
             lex = lexs[0] if CYR_TAIL_RE.search(low[-1]) else lexs[1] if len(lexs) > 1 else None
             self._lex_cache[low] = lex_best(lex, low, self.banned) if lex is not None else []
         got = self._lex_cache[low]

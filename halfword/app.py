@@ -21,7 +21,7 @@ from . import panel
 from .caret import CaretLocator, SelectionTooLong
 from .layout import LayoutDetector
 from .llm import LLM, on_ac_power
-from .model import DOC_WEIGHT, WORD_CH, WORD_RE, BaseModel, Predictor, Suggestion, UserModel, parse_context
+from .model import DOC_WEIGHT, WORD_CH, WORD_RE, BaseModel, Predictor, Suggestion, UserModel, lex_best, parse_context
 from .overlay import Overlay
 from .stats import Stats
 from .trainer import Trainer
@@ -353,6 +353,7 @@ class App:
             try:
                 det = LayoutDetector(known=self.predictor.word_count, never=never, keymap=pair.keymap,
                                      bigram=self.predictor.bigram_prob)
+                lex_best(det.ru, "а"), lex_best(det.en, "a")  # накопленные частоты словаря — не на главном потоке
             except Exception:
                 log.exception("не загрузил словари раскладки")
                 return
@@ -362,6 +363,7 @@ class App:
 
     def _set_layout(self, det: LayoutDetector):
         self.layout = self.predictor.layout = det
+        self.predictor.lexicons = (det.ru, det.en)  # частотные словари — и для дописывания слова
         self.miss = MissWatch(det.convert_text, lambda text: det.detect(text) is None)
         det.never = {w.lower() for w in self.cfg.layout_never}
         det._cache.clear()
