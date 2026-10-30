@@ -362,3 +362,14 @@ class NgramContinuationTest(unittest.TestCase):
         self.assertEqual(det.detect("ok пойду yf ").insert, "на ")
         self.assertIsNone(LayoutDetector(ru, en, params=replace(par, ngram_min=0.0),
                                          bigram=p.bigram_prob).detect("ok пойду yf "))
+
+
+class LookBackTest(unittest.TestCase):
+    def test_short_word_before_foreign_term(self):
+        from dataclasses import replace
+        from halfword.layout import LayoutDetector, Lexicon, Params
+        ru, en = Lexicon.load("ru"), Lexicon.load("en")
+        det = LayoutDetector(ru, en)
+        self.assertEqual(det.detect("b python b ghbdtn ").insert, "и python и привет ")
+        off = LayoutDetector(ru, en, params=replace(Params(), lookback=0))
+        self.assertEqual(off.detect("b python b ghbdtn ").insert, "и привет ")

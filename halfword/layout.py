@@ -183,6 +183,8 @@ class Params:
     prior_min: int = 1          # и их не меньше стольких
     prior_total: float = 2.5    # сумма перевесов цепочки
     prior_conv_z: float = 3.0   # каждое слово цепочки в переводе не реже такой частоты
+    lookback: int = 1           # исправляя цепочку, захватить короткие «сомнительные» слова до неё через столько
+                                # верных слов другого языка («b language b python»); 0 — выключено
     ngram_min: float = 0.01     # короткое слово: перевод — частое продолжение левого слова (P ≥ этого); 0 — выключено
     ngram_total: float = 1.0    # и сумма перевесов цепочки не меньше
     prior_en_extra: float = 4.0  # перевод в английский — сумма перевесов больше на столько («ща» в английской фразе)
@@ -432,6 +434,25 @@ class LayoutDetector:
         other = sum(1 for t in before if t.to_cyr == to_cyr and t.status == "right" and t.own_z > 0)
         return same >= p.prior_min and same >= p.prior_share * (same + other)
 
+    def _look_back(self, text: str, chain: list[_Tok]) -> list[_Tok]:
+        """Короткие слова той же раскладки перед цепочкой, отделённые от неё верными словами (другого языка)."""
+        toks = self._chunks(text)
+        i = next((k for k, t in enumerate(toks) if t.start == chain[0].start), None)
+        if i is None:
+            return chain
+        extra, gap = [], 0
+        for t in reversed(toks[:i]):
+            if t.to_cyr != chain[0].to_cyr:
+                break
+            if t.status == "unsure" and t.letters <= 2 and t.conv_z >= self.p.prior_conv_z and not t.never:
+                extra.append(t)
+                gap = 0
+            elif t.status == "right" and gap < self.p.lookback:
+                gap += 1
+            else:
+                break
+        return [*reversed(extra), *chain]
+
     def _ngram_ok(self, chain: list[_Tok], before: list[_Tok], total: float) -> bool:
         """Перевод цепочки продолжает фразу: каждое слово — частое продолжение предыдущего (в своих текстах)."""
         p = self.p
@@ -469,6 +490,8 @@ class LayoutDetector:
         return fix
 
     def _fix(self, text: str, chain: list[_Tok], total: float, auto: bool, closed: bool) -> LayoutFix:
+        if self.p.lookback > 0 and closed:
+            chain = self._look_back(text, chain)
         start = chain[0].start
         orig = text[start:]
         parts, pos = [], start
