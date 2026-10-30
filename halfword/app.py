@@ -351,7 +351,8 @@ class App:
 
         def work():
             try:
-                det = LayoutDetector(known=self.predictor.word_count, never=never, keymap=pair.keymap)
+                det = LayoutDetector(known=self.predictor.word_count, never=never, keymap=pair.keymap,
+                                     bigram=self.predictor.bigram_prob)
             except Exception:
                 log.exception("не загрузил словари раскладки")
                 return

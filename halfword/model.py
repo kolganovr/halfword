@@ -674,6 +674,14 @@ class Predictor:
         return Suggestion(insert=word, word=word, confidence=pr, level="layout", whole_word=True,
                           replace=len(raw))
 
+    def bigram_prob(self, a: str, b: str) -> float:
+        """P(b | a) по биграммам базы и набранного (нижний регистр) — для детектора раскладки."""
+        total, lst = self.base.bi.get(a, (0, ()))
+        n = next((c for w, c in lst if w == b), 0)
+        u = self.user.bi.get(a) or {}
+        tot = total + sum(u.values()) * USER_WEIGHT
+        return (n + u.get(b, 0) * USER_WEIGHT) / tot if tot else 0.0
+
     def word_count(self, w: str) -> int:
         """Сколько раз слово (нижний регистр) встретилось в базовой и личной модели — для детектора раскладки."""
         return self.base.uni.get(w, 0) + self.user.uni.get(w, 0)

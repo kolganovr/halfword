@@ -347,3 +347,18 @@ class MessagePriorTest(unittest.TestCase):
         from halfword.layout import LayoutDetector, Params
         det = LayoutDetector(self.det.ru, self.det.en, params=replace(Params(), prior_share=0.0))
         self.assertIsNone(det.detect("переходить с language yf "))
+
+
+class NgramContinuationTest(unittest.TestCase):
+    def test_short_word_continues_phrase(self):
+        from dataclasses import replace
+        from halfword.layout import LayoutDetector, Lexicon, Params
+        from halfword.model import BaseModel, Predictor
+        p = Predictor(BaseModel.train(["пойду на рынок. пойду на рынок завтра. пойду на работу"] * 3))
+        self.assertGreater(p.bigram_prob("пойду", "на"), 0.9)
+        ru, en = Lexicon.load("ru"), Lexicon.load("en")
+        par = replace(Params(), prior_share=0.0)
+        det = LayoutDetector(ru, en, params=par, bigram=p.bigram_prob)
+        self.assertEqual(det.detect("ok пойду yf ").insert, "на ")
+        self.assertIsNone(LayoutDetector(ru, en, params=replace(par, ngram_min=0.0),
+                                         bigram=p.bigram_prob).detect("ok пойду yf "))

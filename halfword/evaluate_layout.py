@@ -401,6 +401,16 @@ def known_counter(texts) -> Counter:
     return c
 
 
+def bigram_prob(texts):
+    pairs: Counter = Counter()
+    left: Counter = Counter()
+    for t in texts:
+        ws = [w.lower() for w in WORD_RE.findall(t)]
+        left.update(ws[:-1])
+        pairs.update(zip(ws, ws[1:]))
+    return lambda a, b: pairs.get((a, b), 0) / left[a] if left.get(a) else 0.0
+
+
 def sample(items: list, limit: int, seed: int) -> list:
     if limit and len(items) > limit:
         idx = sorted(random.Random(seed).sample(range(len(items)), limit))
@@ -549,6 +559,8 @@ def main(argv=None):
             continue
         known = ds.known
         det = LayoutDetector(ru, en, known=lambda w, k=known: k.get(w, 0)) if known else LayoutDetector(ru, en)
+        if known:  # биграммы своих текстов (обучающая часть набора): P(слово | левое слово)
+            det.bigram = bigram_prob(ds.train)
         eng = V2Engine(det)
         if args.tries:
             for spec in ["", *args.tries]:

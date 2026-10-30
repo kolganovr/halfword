@@ -183,6 +183,8 @@ class Params:
     prior_min: int = 1          # и их не меньше стольких
     prior_total: float = 2.5    # сумма перевесов цепочки
     prior_conv_z: float = 3.0   # каждое слово цепочки в переводе не реже такой частоты
+    ngram_min: float = 0.01     # короткое слово: перевод — частое продолжение левого слова (P ≥ этого); 0 — выключено
+    ngram_total: float = 1.0    # и сумма перевесов цепочки не меньше
     prior_en_extra: float = 4.0  # перевод в английский — сумма перевесов больше на столько («ща» в английской фразе)
     max_chunks: int = 8
 
@@ -220,7 +222,7 @@ class LayoutDetector:
 
     def __init__(self, ru: Lexicon | None = None, en: Lexicon | None = None, keymap: KeyMap | None = None,
                  known: Callable[[str], int] | None = None, never: Iterable[str] = (),
-                 params: Params | None = None):
+                 params: Params | None = None, bigram: Callable[[str, str], float] | None = None):
         self.ru = ru or Lexicon.load("ru")
         self.en = en or Lexicon.load("en")
         self.keys = keymap or KeyMap()
@@ -228,6 +230,7 @@ class LayoutDetector:
         self.never = {w.lower() for w in never}
         self.p = params or Params()
         self._cache: dict[str, _Tok] = {}
+        self.bigram = bigram  # (левое слово, слово) → P(слово | левое) по своим текстам, нижний регистр
 
     # --- оценка слова -------------------------------------------------------------------------
     def word_score(self, w: str, cyr: bool) -> tuple[float, float]:
@@ -405,6 +408,8 @@ class LayoutDetector:
         if not any(t.status == "wrong" for t in chain):
             if p.prior_share > 0 and self._prior_ok(chain, before, total):
                 return self._fix(text, chain, total, False, closed=True)
+            if p.ngram_min > 0 and self.bigram is not None and self._ngram_ok(chain, before, total):
+                return self._fix(text, chain, total, False, closed=True)
             return None
         if before and any(t.to_cyr is not None and t.to_cyr != chain[0].to_cyr and t.status == "right"
                           and t.own_z > 0 and not t.never for t in before[-3:]):
@@ -426,6 +431,20 @@ class LayoutDetector:
                    and t.own_z > 0)
         other = sum(1 for t in before if t.to_cyr == to_cyr and t.status == "right" and t.own_z > 0)
         return same >= p.prior_min and same >= p.prior_share * (same + other)
+
+    def _ngram_ok(self, chain: list[_Tok], before: list[_Tok], total: float) -> bool:
+        """Перевод цепочки продолжает фразу: каждое слово — частое продолжение предыдущего (в своих текстах)."""
+        p = self.p
+        if total < p.ngram_total or not before or before[-1].to_cyr is None or any(t.never for t in chain):
+            return False
+        prev = before[-1]
+        left = (prev.core if prev.status == "right" else prev.conv_core).lower()
+        for t in chain:
+            word = t.conv_core.lower()
+            if self.bigram(left, word) < p.ngram_min:
+                return False
+            left = word
+        return True
 
     def _open(self, text: str, toks: list[_Tok]) -> LayoutFix | None:
         """Недописанное слово: свой язык так не начинается, а перевод — начало частого слова."""
