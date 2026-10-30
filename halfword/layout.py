@@ -187,7 +187,9 @@ class Params:
                                 # верных слов другого языка («b language b python»); 0 — выключено
     ngram_min: float = 0.01     # короткое слово: перевод — частое продолжение левого слова (P ≥ этого); 0 — выключено
     ngram_total: float = 1.0    # и сумма перевесов цепочки не меньше
-    prior_en_extra: float = 4.0  # перевод в английский — сумма перевесов больше на столько («ща» в английской фразе)
+    prior_en_extra: float = 4.0
+    short_auto_total: float = 3.0  # цепочку по языку сообщения или продолжению фразы — автозаменой при таком
+                                   # перевесе; 0 — только подсказкой  # перевод в английский — сумма перевесов больше на столько («ща» в английской фразе)
     max_chunks: int = 8
 
 
@@ -408,10 +410,11 @@ class LayoutDetector:
         total = sum(t.margin for t in chain)
         before = toks[: len(toks) - len(chain)]
         if not any(t.status == "wrong" for t in chain):
+            auto = 0 < p.short_auto_total <= total
             if p.prior_share > 0 and self._prior_ok(chain, before, total):
-                return self._fix(text, chain, total, False, closed=True)
+                return self._fix(text, chain, total, auto, closed=True)
             if p.ngram_min > 0 and self.bigram is not None and self._ngram_ok(chain, before, total):
-                return self._fix(text, chain, total, False, closed=True)
+                return self._fix(text, chain, total, auto, closed=True)
             return None
         if before and any(t.to_cyr is not None and t.to_cyr != chain[0].to_cyr and t.status == "right"
                           and t.own_z > 0 and not t.never for t in before[-3:]):
