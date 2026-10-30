@@ -260,6 +260,10 @@ def measure(pred_factory, text: str, rows: list | None = None, noise: float = 0.
         "p50_ms": round(statistics.median(times), 3) if times else 0.0,
         "p95_ms": round(_pct(times, 0.95), 3), "max_ms": round(max(times), 2) if times else 0.0,
     }
+    for lvl in ("pub", "lex"):  # запасные уровни: сколько показов, доля верных, сэкономлено
+        g = [x for x in rows if x[3] == lvl]
+        if g:
+            out[lvl] = [len(g), prec(g), sum(x[6] for x in g)]
     if noise > 0:
         tw = r["typo_words"]
         out.update(noise=noise, words=r["words"], typo_words=tw, typo_avoided=r["typo_avoided"],
@@ -434,11 +438,13 @@ def main(argv=None):
     ap.add_argument("--noise", type=float, default=0.0, help="доля слов с синтетическими опечатками в проверочном тексте")
     ap.add_argument("--noise-seed", type=int, default=N.SEED, help="зерно шума")
     ap.add_argument("--pub", help="T-091: файл общей модели (.pkl) запасным уровнем; пороги — pub_* из config, "
-                                  "--set pub.<атрибут>=значение")
+                                  "--set pub.<атрибут>=значение; off — без общей модели, даже если она включена в config")
     ap.add_argument("--baseline", help="путь к базе (по умолчанию data/ или tests/fixtures для --synthetic)")
     a = ap.parse_args(argv)
     cfg = _load_cfg(a.synthetic)
-    if a.pub:
+    if a.pub == "off":
+        cfg.pub_fallback = False
+    elif a.pub:
         cfg.pub_fallback, cfg.pub_model = True, a.pub
     overrides, topts = _parse_sets(a.set), _parse_sets(a.train)
 
@@ -533,6 +539,7 @@ def _brief(spec: str, res: dict, base: dict | None) -> str:
                    f"на 1000 {m['shown_1k']:5.1f} | в слове {m['word_shown']} {m['word_prec']:.1f}% "
                    f"{m['word_saved']} | след. {m['next_shown']} {m['next_prec']:.1f}% {m['next_saved']} "
                    f"| форма {m['form_pct']:.1f}% p95 {m['p95_ms']:.2f}"
+                   + "".join(f" | {k} {m[k][0]} {m[k][1]:.1f}% {m[k][2]}" for k in ("pub", "lex") if k in m)
                    + _noise_brief(m))
     return "\n".join(out)
 
