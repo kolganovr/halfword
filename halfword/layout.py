@@ -177,6 +177,13 @@ class Params:
     ru2en_short_margin: float = 5.0
     ru2en_extra: float = 1.0  # русский текст основной: в английский переводить с бо́льшим перевесом
     ctx_bonus: float = 0.5      # перед цепочкой слова языка перевода
+    # язык сообщения: цепочка только из «сомнительных» слов (короткие «yf», «c») переводится, если до неё в строке
+    # слов языка перевода не меньше такой доли; 0 — выключено. Подобрано на наборах public, mixed, notes, tg
+    prior_share: float = 0.5
+    prior_min: int = 1          # и их не меньше стольких
+    prior_total: float = 2.5    # сумма перевесов цепочки
+    prior_conv_z: float = 3.0   # каждое слово цепочки в переводе не реже такой частоты
+    prior_en_extra: float = 4.0  # перевод в английский — сумма перевесов больше на столько («ща» в английской фразе)
     max_chunks: int = 8
 
 
@@ -391,10 +398,14 @@ class LayoutDetector:
     def _closed(self, text: str, toks: list[_Tok]) -> LayoutFix | None:
         p = self.p
         chain = self._chain(toks)
-        if not chain or not any(t.status == "wrong" for t in chain):
+        if not chain:
             return None
         total = sum(t.margin for t in chain)
         before = toks[: len(toks) - len(chain)]
+        if not any(t.status == "wrong" for t in chain):
+            if p.prior_share > 0 and self._prior_ok(chain, before, total):
+                return self._fix(text, chain, total, False, closed=True)
+            return None
         if before and any(t.to_cyr is not None and t.to_cyr != chain[0].to_cyr and t.status == "right"
                           and t.own_z > 0 and not t.never for t in before[-3:]):
             total += p.ctx_bonus  # перед цепочкой уже пишут на языке перевода
@@ -405,6 +416,16 @@ class LayoutDetector:
             or t.letters >= p.auto_long_letters and t.status == "wrong" and t.margin >= p.auto_long_margin
             for t in chain)
         return self._fix(text, chain, total, auto, closed=True)
+
+    def _prior_ok(self, chain: list[_Tok], before: list[_Tok], total: float) -> bool:
+        """Язык сообщения: до цепочки в строке пишут на языке перевода — короткие слова переводим и без «wrong»."""
+        p, to_cyr = self.p, chain[0].to_cyr
+        if total < p.prior_total + (0 if to_cyr else p.prior_en_extra) or any(t.conv_z < p.prior_conv_z or t.never for t in chain):
+            return False
+        same = sum(1 for t in before if t.to_cyr is not None and t.to_cyr != to_cyr and t.status == "right"
+                   and t.own_z > 0)
+        other = sum(1 for t in before if t.to_cyr == to_cyr and t.status == "right" and t.own_z > 0)
+        return same >= p.prior_min and same >= p.prior_share * (same + other)
 
     def _open(self, text: str, toks: list[_Tok]) -> LayoutFix | None:
         """Недописанное слово: свой язык так не начинается, а перевод — начало частого слова."""

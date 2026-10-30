@@ -370,6 +370,14 @@ def grid_row(label: str, r: dict) -> str:
             f"верн {pc(r['correct_translation']['recall'], 2):>7} | p95 {r['detect_p95_ms']:.2f}")
 
 
+def brief_row(label: str, r: dict) -> str:
+    a = r["recall_by_len_dir"]["all"]
+    fp = list(r["false_per_10k"].values())[0]
+    return (f"{label:40} {r['set']:7} R1-2 {pc(a['1-2']['recall'])} R1-2цеп {pc(r['recall_short_in_chain']['recall'])} "
+            f"R3+ {pc(r['recall_ge3'])} ложн/10k {num(fp['per_10k'])} в иск. {num(r['false_in_distorted']['per_10k'])} "
+            f"задели {r['collateral_fixes']} верн {pc(r['correct_translation']['recall'], 2)} p95 {r['detect_p95_ms']:.2f}")
+
+
 # --- наборы ------------------------------------------------------------------------------------------------------
 def split_messages(text: str, max_tokens: int = 30) -> list[str]:
     """Личный текст → «сообщения»: строки, длинные режем по концам предложений."""
@@ -507,6 +515,8 @@ def main(argv=None):
     ap.add_argument("--grid", action="store_true", help="v2: перебор ключевых порогов Params")
     ap.add_argument("--grid-full", action="store_true", help="с --grid: полное произведение значений (много прогонов)")
     ap.add_argument("--json", action="store_true", help="машинный вывод: JSON в stdout")
+    ap.add_argument("--try", dest="tries", action="append", default=[],
+                    help="v2: серия гипотез \"a=1;b=2\" (поля Params), строка на гипотезу и набор")
     args = ap.parse_args(argv)
 
     names = ["public", "mixed", "notes", "tg"] if args.set == "all" else [args.set]
@@ -540,6 +550,16 @@ def main(argv=None):
         known = ds.known
         det = LayoutDetector(ru, en, known=lambda w, k=known: k.get(w, 0)) if known else LayoutDetector(ru, en)
         eng = V2Engine(det)
+        if args.tries:
+            for spec in ["", *args.tries]:
+                over = {k: json.loads(v) for k, v in (x.split("=", 1) for x in spec.split(";") if x)}
+                det.p = replace(Params(), **over)
+                det._cache.clear()
+                r = report(run(variants, eng, args.mode), meta | {"params": over})
+                out.append(r)
+                if not args.json:
+                    print(brief_row(spec or "как есть", r), flush=True)
+            continue
         if not args.grid:
             r = report(run(variants, eng, args.mode), meta)
             out.append(r)

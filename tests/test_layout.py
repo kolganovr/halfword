@@ -324,3 +324,26 @@ class EvaluateStandTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MessagePriorTest(unittest.TestCase):
+    """Короткое слово среди слов другого языка: переводим, если сообщение на языке перевода."""
+
+    @classmethod
+    def setUpClass(cls):
+        from halfword.layout import LayoutDetector, Lexicon
+        cls.det = LayoutDetector(Lexicon.load("ru"), Lexicon.load("en"))
+
+    def test_short_word_after_english_term(self):
+        f = self.det.detect("переходить с language yf ")
+        self.assertIsNotNone(f)
+        self.assertEqual(f.insert, "на ")
+
+    def test_english_short_word_stays(self):
+        self.assertIsNone(self.det.detect("переходить с language to "))
+
+    def test_off(self):
+        from dataclasses import replace
+        from halfword.layout import LayoutDetector, Params
+        det = LayoutDetector(self.det.ru, self.det.en, params=replace(Params(), prior_share=0.0))
+        self.assertIsNone(det.detect("переходить с language yf "))
