@@ -1,6 +1,6 @@
 """Офлайн-стенд детектора раскладки: искажаем чистые сообщения, «печатаем» их и считаем метрики.
 
-python -X utf8 -m halfword.evaluate_layout [--set public|notes|tg|all] [--detector v2|baseline]
+python -X utf8 -m halfword.evaluate_layout [--set public|mixed|notes|tg|all] [--detector v2|baseline]
                                            [--mode suggest|auto] [--limit N] [--seed 1] [--grid] [--json]
 
 Метрики и цели — Документация/Спецификации/Раскладка_v2.md (§ Метрики успеха → Офлайн).
@@ -127,6 +127,20 @@ def make_variants(msg: str, group: str, seed: int) -> list[Variant]:
         head = {i for i in dom_idx if i < k}
         if len(head) >= 2:
             out.append(distorted(head, "head"))
+    fore = "lat" if dom == "cyr" else "cyr"
+    if group == "mixed" and any(base[i].script == fore for i in cand):
+        # (д) после слова другого языка забыли переключиться обратно: следующие 1–3 слова — в его раскладке
+        ends = [i for i in cand if base[i].script == fore and i + 1 < len(base) and base[i + 1].script == dom]
+        if ends:
+            e, k = rng.choice(ends), rng.randint(1, 3)
+            idx = set()
+            for j in range(e + 1, len(base)):
+                if base[j].script != dom or len(idx) >= k:
+                    break
+                idx.add(j)
+            out.append(distorted(idx, "after"))
+        # (е) слова другого языка набраны в раскладке основного: забыли переключиться туда
+        out.append(distorted({i for i in cand if base[i].script == fore}, "ins"))
     return out
 
 
@@ -404,6 +418,13 @@ def load_public() -> DataSet:
     return DataSet("public", items, [m for m, _g in items], Counter(), per_fold=True)
 
 
+def load_mixed(seed: int) -> DataSet:
+    """Смешанный текст (выдуманные шаблоны и публичные фразы, см. mixed_text): своих текстов у набора нет."""
+    from .mixed_text import mixed_messages
+    msgs = mixed_messages(seed)
+    return DataSet("mixed", [(m, "mixed") for m in msgs], msgs, Counter(), per_fold=True)
+
+
 def load_notes(limit: int, seed: int) -> DataSet | None:
     files = [f for _root, f in text_files_safe()]
     if not files:
@@ -478,7 +499,7 @@ def main(argv=None):
     except (AttributeError, OSError):
         pass
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--set", default="public", choices=("public", "notes", "tg", "all"))
+    ap.add_argument("--set", default="public", choices=("public", "mixed", "notes", "tg", "all"))
     ap.add_argument("--detector", default="v2", choices=("v2", "baseline"))
     ap.add_argument("--mode", default="suggest", choices=("suggest", "auto"))
     ap.add_argument("--limit", type=int, default=None, help="сообщений в наборе (public — все, личные — 2000; 0 — без предела)")
@@ -488,7 +509,7 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true", help="машинный вывод: JSON в stdout")
     args = ap.parse_args(argv)
 
-    names = ["public", "notes", "tg"] if args.set == "all" else [args.set]
+    names = ["public", "mixed", "notes", "tg"] if args.set == "all" else [args.set]
     ru = en = None
     if args.detector == "v2":
         t0 = time.time()
@@ -496,9 +517,9 @@ def main(argv=None):
         log(f"словари: {time.time() - t0:.1f} с")
     out = []
     for name in names:
-        limit = args.limit if args.limit is not None else (0 if name == "public" else PERSONAL_LIMIT)
-        if name == "public":
-            ds = load_public()
+        limit = args.limit if args.limit is not None else (0 if name in ("public", "mixed") else PERSONAL_LIMIT)
+        if name in ("public", "mixed"):
+            ds = load_public() if name == "public" else load_mixed(args.seed)
             ds.items = sample(ds.items, limit, args.seed)
         else:
             ds = (load_notes if name == "notes" else load_tg)(limit, args.seed)
