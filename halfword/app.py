@@ -1076,7 +1076,11 @@ class App:
                                 else " ✎" if s.level in ("snippet", "fix") else "")  # ✎ — набранное заменится
         if long and len(self.variants) > 1:
             hint += f" {self.vi + 1}/{len(self.variants)}"
-        self.overlay.show(s.insert, x, y, h, hint, long=long)
+        # слово целиком: набранная часть бледно перед дописываемой (замены и сниппеты стирают набранное — показываем как есть)
+        prefix = ""
+        if getattr(self.cfg, "overlay_prefix", True) and not s.replace and s.level not in ("layout", "fix", "snippet"):
+            prefix = parse_context(self.buf)[2][-24:]
+        self.overlay.show(s.insert, x, y, h, hint, long=long, prefix=prefix)
         if s != self.suggestion:
             self.shown_id += 1
             self.history[self.shown_id] = s

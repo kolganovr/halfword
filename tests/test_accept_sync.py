@@ -103,6 +103,18 @@ class AppFixesTest(unittest.TestCase):
             me._handle("accept", W.VK_TAB, 3)
         st.assert_called_once_with("кумент ")
 
+    def test_overlay_gets_typed_part_of_word(self):
+        me = self.me
+        me.overlay = mock.Mock()
+        me._append("Сделай доку")
+        me._show(Suggestion("мент", "документ", .9, "stem"), 10, 10, 20, 1)
+        self.assertEqual(me.overlay.show.call_args.kwargs["prefix"], "доку")
+        me._show(Suggestion("шаг", "шаг", .9, "tri", replace=4), 10, 10, 20, 2)  # замена стирает набранное
+        self.assertEqual(me.overlay.show.call_args.kwargs["prefix"], "")
+        me.cfg.overlay_prefix = False
+        me._show(Suggestion("ент", "документ", .9, "stem"), 10, 10, 20, 3)
+        self.assertEqual(me.overlay.show.call_args.kwargs["prefix"], "")
+
     def test_accept_learns_only_finished_words(self):
         me = self.me
         me.cfg.learn = True
