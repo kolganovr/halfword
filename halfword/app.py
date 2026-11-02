@@ -802,7 +802,11 @@ class App:
             self.stats.layout_fixed(s.replace, len(text))
             # до вставки, как в _apply_layout: нажатия во время вставки хук переведёт уже в новой раскладке
             self._switch(cyr, row)
-        self._insert(text, erase=s.replace)
+        held_ctrl = self.hook.release_ctrl() if word else []  # Ctrl+→: с зажатым Ctrl часть программ не вставляет символы
+        try:
+            self._insert(text, erase=s.replace)
+        finally:
+            self.hook.restore_ctrl(held_ctrl)
         if s.replace:
             self.buf = self.buf[:max(0, len(self.buf) - s.replace)]
         if s.level != "layout":

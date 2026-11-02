@@ -43,6 +43,8 @@ VK_PAUSE, VK_SCROLL = 0x13, 0x91
 HOTKEY_VK = {"pause": VK_PAUSE, "scroll_lock": VK_SCROLL}  # ручная клавиша раскладки (double_shift — два тапа Shift)
 VK_LSHIFT, VK_RSHIFT = 0xA0, 0xA1
 SHIFTS = (0x10, VK_LSHIFT, VK_RSHIFT)
+VK_LCONTROL, VK_RCONTROL = 0xA2, 0xA3
+CTRLS = (VK_CONTROL, VK_LCONTROL, VK_RCONTROL)
 DOUBLE_SHIFT_S = 0.4   # два тапа Shift подряд не дольше
 GATE_DELIMS = set(".,;:!?)]}\"'»…")  # и пробельные: после них автозамена раскладки смотрит на закрытое слово
 GATE_MAX_S = 0.3       # главный поток не решил за это время (завис на UIA) — придержанный ввод отпускаем сами
@@ -190,6 +192,14 @@ def send_key(vk: int, scan: int = 0, extended: bool = False, extra: int = REPLAY
         arr[j].type = 1
         arr[j].ki = KEYBDINPUT(vk, scan, flags | (0x0001 if extended else 0), 0, extra)  # EXTENDEDKEY
     user32.SendInput(2, arr, ctypes.sizeof(INPUT))
+
+
+def key_event(vk: int, up: bool, extended: bool = False):
+    """Одно событие клавиши (вниз или вверх), помеченное MAGIC: хук его не увидит и не сочтёт набором."""
+    arr = (INPUT * 1)()
+    arr[0].type = 1
+    arr[0].ki = KEYBDINPUT(vk, 0, (0x0002 if up else 0) | (0x0001 if extended else 0), 0, MAGIC)
+    user32.SendInput(1, arr, ctypes.sizeof(INPUT))
 
 
 def send_key_shifted(vk: int, scan: int, extended: bool, shift: bool):
@@ -386,6 +396,7 @@ class Shared:
     hkl_override: int = 0      # раскладка, на которую только что переключили окно (оно её ещё не применило)
     hkl_override_until: float = 0.0
     layout_hotkey: str = "none"  # ручная клавиша раскладки: pause | scroll_lock | double_shift | none
+    ctrl_up_seen: bool = False   # человек отпустил Ctrl (его собственное отпускание, не наше) — после снятия на время вставки не возвращаем
 
 
 class Hook:
@@ -410,6 +421,28 @@ class Hook:
         self.seq += 1
         self.events.put((self.seq,) + ev)
 
+    # --- Ctrl на время вставки по Ctrl+→ ---
+    def release_ctrl(self) -> list[int]:
+        """Снять зажатый Ctrl перед вставкой текста: с Ctrl юникод-символ часть программ (Electron, терминалы)
+        считает сочетанием и не вставляет, а плашка при этом уже укоротилась. → какие Ctrl были зажаты."""
+        held = [vk for vk in (VK_LCONTROL, VK_RCONTROL) if _down(vk)]
+        self.shared.ctrl_up_seen = False
+        for vk in held:
+            key_event(vk, up=True, extended=vk == VK_RCONTROL)
+        return held
+
+    def restore_ctrl(self, held: list[int]):
+        """Вернуть Ctrl после вставки (человек может тут же нажать → ещё раз). Отпустил сам — не возвращаем,
+        иначе Ctrl залипнет; отпустил в момент возврата — снимаем снова."""
+        if not held or self.shared.ctrl_up_seen:
+            return
+        for vk in held:
+            key_event(vk, up=False, extended=vk == VK_RCONTROL)
+        time.sleep(0.005)
+        if self.shared.ctrl_up_seen:
+            for vk in held:
+                key_event(vk, up=True, extended=vk == VK_RCONTROL)
+
     # --- клавиатура ---
     def _on_kb(self, code, wparam, lparam):
         if code == 0:
@@ -425,6 +458,8 @@ class Hook:
     def _handle_key(self, kb: KBDLLHOOKSTRUCT, wparam) -> bool:
         vk = kb.vkCode
         if wparam in (WM_KEYUP, WM_SYSKEYUP):
+            if vk in CTRLS:
+                self.shared.ctrl_up_seen = True
             if vk in self._swallow_up:
                 self._swallow_up.discard(vk)
                 return True

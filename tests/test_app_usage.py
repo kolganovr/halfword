@@ -27,7 +27,8 @@ def make_app(d: Path):
     me.caret = SimpleNamespace(is_password=lambda h: False, text_before_caret=lambda n: "",
                                locate=lambda h: (100, 100, 20, "test"))
     me.llm = SimpleNamespace(running=True)
-    me.hook = SimpleNamespace(release_held=lambda force=False: None)
+    me.hook = SimpleNamespace(release_held=lambda force=False: None, release_ctrl=lambda: [],
+                              restore_ctrl=lambda held: None)
     me.key_hint = "Tab"
     me.buf, me.buf_off, me.fg, me.exe = "", 0, None, ""
     me.history, me.shown_id = {}, 0

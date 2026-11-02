@@ -142,6 +142,75 @@ class HeldKeysTest(unittest.TestCase):
         self.assertFalse(hook._hold(kb, W.VK_PACKET, False))  # вставка кончилась — не откладываем
 
 
+class CtrlDuringInsertTest(unittest.TestCase):
+    """Ctrl+→: на время вставки Ctrl снимаем (с ним часть программ не вставляет символы), потом возвращаем."""
+
+    def setUp(self):
+        self.sh = W.Shared()
+        self.hook = W.Hook(None, self.sh)
+        self.ev = []
+
+    def _run(self, down, between=None):
+        with mock.patch.object(W, "_down", lambda vk: vk in down), \
+                mock.patch.object(W, "key_event", lambda vk, up, extended=False: self.ev.append((vk, up))), \
+                mock.patch.object(W.time, "sleep", lambda s: None):
+            held = self.hook.release_ctrl()
+            if between:
+                between()
+            self.hook.restore_ctrl(held)
+        return held
+
+    def test_released_and_pressed_back(self):
+        held = self._run({W.VK_LCONTROL})
+        self.assertEqual(held, [W.VK_LCONTROL])
+        self.assertEqual(self.ev, [(W.VK_LCONTROL, True), (W.VK_LCONTROL, False)])
+
+    def test_not_pressed_back_if_human_released_it(self):
+        self._run({W.VK_LCONTROL}, between=lambda: setattr(self.sh, "ctrl_up_seen", True))
+        self.assertEqual(self.ev, [(W.VK_LCONTROL, True)])  # без возврата: Ctrl не залипнет
+
+    def test_released_again_if_human_let_go_while_pressing_back(self):
+        # отпустили ровно в момент возврата: после нажатия ещё раз снимаем
+        with mock.patch.object(W, "_down", lambda vk: vk == W.VK_RCONTROL), \
+                mock.patch.object(W, "key_event",
+                                  lambda vk, up, extended=False: (self.ev.append((vk, up)),
+                                                                  setattr(self.sh, "ctrl_up_seen", True) if not up else None)), \
+                mock.patch.object(W.time, "sleep", lambda s: None):
+            self.hook.restore_ctrl(self.hook.release_ctrl())
+        self.assertEqual(self.ev, [(W.VK_RCONTROL, True), (W.VK_RCONTROL, False), (W.VK_RCONTROL, True)])
+
+    def test_nothing_held_nothing_sent(self):
+        self.assertEqual(self._run(set()), [])
+        self.assertEqual(self.ev, [])
+
+    def test_hook_marks_human_ctrl_up(self):
+        kb = W.KBDLLHOOKSTRUCT(vkCode=W.VK_LCONTROL)
+        self.sh.ctrl_up_seen = False
+        self.hook._handle_key(kb, W.WM_KEYUP)
+        self.assertTrue(self.sh.ctrl_up_seen)
+
+    def test_word_accept_wraps_insert_in_ctrl_release(self):
+        from tests.test_app_usage import make_app
+        with tempfile.TemporaryDirectory() as d:
+            me = make_app(Path(d))
+            me._handle("char", "x")  # фиксирует активное окно
+            me._reset_buf()
+            order = []
+            me.hook = SimpleNamespace(release_held=lambda force=False: None,
+                                      release_ctrl=lambda: order.append("up") or [W.VK_LCONTROL],
+                                      restore_ctrl=lambda held: order.append(("down", held)))
+            me._append("и")
+            me.suggestion = Suggestion("и ещё", "", .9, "long")
+            with mock.patch.object(A, "send_text", lambda t: order.append("text")):
+                me._handle("accept_word")
+            self.assertEqual(order, ["up", "text", ("down", [W.VK_LCONTROL])])
+            order.clear()
+            me.suggestion = Suggestion("слово", "", .9, "tri")
+            with mock.patch.object(A, "send_text", lambda t: order.append("text")):
+                me._handle("accept")  # Tab: Ctrl не трогаем
+            self.assertEqual(order[0], "text")
+
+
 class LLMBackoffTest(unittest.TestCase):
     def test_no_restart_right_after_crash(self):
         llm = L.LLM("нет.gguf")
