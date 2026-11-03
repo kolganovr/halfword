@@ -40,18 +40,19 @@ class _MARGINS(ctypes.Structure):
 
 # Палитры. Светлая — исходная; тёмная — под тёмную тему Windows.
 # Фон и текст нейтральные (плашка живёт в чужих программах), акцент — янтарь панели и иконки трея.
-LIGHT = dict(bg="#F4F4F4", fg="#6B6B6B", fg_long="#8E8E8E", hint="#A0A0A0", border="#C8C8C8",
-             key_border="#D2D2D2", accent="#B06C0B")
-DARK = dict(bg="#2B2B2B", fg="#C8C8C8", fg_long="#9A9A9A", hint="#7A7A7A", border="#3C3C3C",
-            key_border="#4A4A4A", accent="#E8A23A")
+# T-096: текст подсказки контрастный (светлая 11.5:1, тёмная 12.4:1), чтобы считывался одним взглядом;
+# раньше 4.8:1 и 8.5:1, «Tab» и ✦✦ были ниже 4.5:1 в светлой теме.
+LIGHT = dict(bg="#F4F4F4", fg="#333333", fg_long="#505050", hint="#707070", border="#C8C8C8",
+             key_border="#C0C0C0", accent="#B06C0B")
+DARK = dict(bg="#2B2B2B", fg="#F0F0F0", fg_long="#C8C8C8", hint="#9C9C9C", border="#3C3C3C",
+            key_border="#5A5A5A", accent="#E8A23A")
 PALETTES = {"light": LIGHT, "dark": DARK}
 BG, FG, HINT, BORDER, FG_LONG = LIGHT["bg"], LIGHT["fg"], LIGHT["hint"], LIGHT["border"], LIGHT["fg_long"]
 
-ALPHA = 0.93
+ALPHA = 0.97                         # через плашку почти не просвечивает чужой текст (было 0.93)
 SYMBOL_FONT = "Segoe UI Symbol"      # ✦ ⇄ ✎: в Segoe UI их нет, подстановка даёт мелкие пятна
 WRAP_EM = 28                         # длинная ✦✦ переносится на столько em, чтобы Tab и «2/3» были рядом
-FADE_STEPS, FADE_STEP_MS = 4, 20     # ~80 мс при появлении из скрытого состояния
-THEME_RECHECK_S = 30                 # реестр перечитываем не чаще
+THEME_RECHECK_S = 30                # реестр перечитываем не чаще
 _PERSONALIZE = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 
 
@@ -140,7 +141,6 @@ class Overlay:
         self._one = 0
         self._space = 0
         self._shown_parts: dict[str, bool] = {"src": False, "cnt": False}
-        self._fade_job = None
         pal = self._pick_palette(force=True)
         self._applied_theme = self._theme_name
         self.win = tk.Toplevel(root)
@@ -153,9 +153,12 @@ class Overlay:
         self.font = tkfont.Font(family=family, size=-16)
         self.hint_font = tkfont.Font(family=family, size=-11)
         self.sym_font = tkfont.Font(family=SYMBOL_FONT, size=-13)
-        self.text = tk.Label(self.inner, bg=pal["bg"], fg=pal["fg"], font=self.font, padx=4, pady=0,
+        # набранная часть слова (бледно) перед дописываемой; пакуется только когда есть
+        self.pre = tk.Label(self.inner, bg=pal["bg"], fg=pal["hint"], font=self.font, padx=0, pady=0, bd=0)
+        self.text = tk.Label(self.inner, bg=pal["bg"], fg=pal["fg"], font=self.font, padx=0, pady=0, bd=0,
                              justify="left")  # перенесённая ✦✦ читается с левого края, а не по центру
-        self.text.pack(side="left")
+        self.text.pack(side="left", padx=(5, 5))  # 5 = прежние 4 внутренних + 1 рамка Label
+        self._pre_shown = False
         # подсказка: клавиша в рамке + значок источника + счётчик вариантов
         self.hint_box = tk.Frame(self.inner, bg=pal["bg"])
         self.hint_box.pack(side="left", padx=(0, 3))
@@ -224,8 +227,9 @@ class Overlay:
         self._applied_theme = self._theme_name
         self._applied.clear()
         self.win.configure(bg=pal["border"])
-        for w in (self.inner, self.hint_box, self.key_box, self.key, self.text, self.src, self.cnt):
+        for w in (self.inner, self.hint_box, self.key_box, self.key, self.text, self.pre, self.src, self.cnt):
             w.configure(bg=pal["bg"])
+        self.pre.configure(fg=pal["hint"])
         self.key_box.configure(highlightbackground=pal["key_border"], highlightcolor=pal["key_border"])
         self.key.configure(fg=pal["hint"])
         self.src.configure(fg=pal["accent"])
@@ -257,10 +261,24 @@ class Overlay:
             dirty = True
         return dirty
 
-    def show(self, text: str, x: int, y: int, line_h: int, hint: str = "Tab", long: bool = False):
+    def _pre_part(self, value: str) -> bool:
+        """Набранная часть слова перед подсказкой: показать/спрятать; True — нужен пересчёт размера."""
+        dirty = self._cfg("pre", self.pre, text=value)
+        if bool(value) != self._pre_shown:
+            if value:
+                self.pre.pack(side="left", padx=(5, 0), before=self.text)
+                self.text.pack_configure(padx=(0, 5))
+            else:
+                self.pre.pack_forget()
+                self.text.pack_configure(padx=(5, 5))
+            self._pre_shown = bool(value)
+            dirty = True
+        return dirty
+
+    def show(self, text: str, x: int, y: int, line_h: int, hint: str = "Tab", long: bool = False, prefix: str = ""):
         px = max(12, min(40, int(line_h * 0.72)))
         pal = self._pick_palette()
-        state = (text, hint, long, px, x, y, self._theme_name)
+        state = (text, hint, long, px, x, y, self._theme_name, prefix)
         if not needs_update(self._state, state, self.visible):
             return
         was_visible = self.visible
@@ -281,7 +299,10 @@ class Overlay:
         wrap = max(px * 12, min(px * WRAP_EM, right - x - px * 5)) if long else 0
         key, src, cnt = parse_hint(hint)
         lead, body = split_lead(text)
+        if lead:
+            prefix = ""  # подсказка начинается с пробела: слово уже закончено, показывать нечего
         x += lead * self._space
+        dirty |= self._pre_part(prefix)
         dirty |= self._cfg("text", self.text, text=body, fg=pal["fg_long"] if long else pal["fg"], wraplength=wrap)
         dirty |= self._cfg("key", self.key, text=key)
         dirty |= self._part("src", self.src, src)
@@ -301,32 +322,12 @@ class Overlay:
                 self.win.update_idletasks()    # позиция должна примениться до показа
         if was_visible:
             return
-        self._cancel_fade()
-        self.win.attributes("-alpha", 0.0)
+        # сразу полной видимости, без разгона прозрачности: на живом наборе подсказка живёт 0,3-0,8 с, 80 мс разгона съедали до трети (T-096)
         user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
         user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
         self.visible = True
-        self._fade(1)
-
-    def _fade(self, k: int):
-        self._fade_job = None
-        try:
-            self.win.attributes("-alpha", ALPHA * k / FADE_STEPS)
-        except tk.TclError:
-            return
-        if k < FADE_STEPS:
-            self._fade_job = self.win.after(FADE_STEP_MS, self._fade, k + 1)
-
-    def _cancel_fade(self):
-        if self._fade_job is not None:
-            try:
-                self.win.after_cancel(self._fade_job)
-            except tk.TclError:
-                pass
-            self._fade_job = None
 
     def hide(self):
         if self.visible:
-            self._cancel_fade()
             user32.ShowWindow(self.hwnd, SW_HIDE)
             self.visible = False

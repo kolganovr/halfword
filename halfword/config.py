@@ -131,6 +131,7 @@ class Config:
     train_gate_pp: float = 0.5      # новая модель хуже прежней на столько п.п. экономии — не подменять
     # интерфейс
     overlay_theme: str = "auto"     # auto (как Windows) | light | dark
+    overlay_prefix: bool = True     # плашка показывает слово целиком: набранное бледно, дописываемое ярко (T-096)
     panel_port: int = 8768          # веб-панель на 127.0.0.1 (занят — пробуются следующие)
     blacklist: list[str] = field(default_factory=lambda: list(DEFAULT_BLACKLIST))
 
