@@ -24,7 +24,10 @@ PUB_MODEL = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".halfword" 
 
 def pub_model_path(cfg: "Config") -> Path:
     """Файл общей модели (T-091): из настройки pub_model или по умолчанию в %USERPROFILE%/.halfword."""
-    return Path(os.path.expandvars(cfg.pub_model)).expanduser() if cfg.pub_model else PUB_MODEL
+    p = Path(os.path.expandvars(cfg.pub_model)).expanduser() if cfg.pub_model else PUB_MODEL
+    if p.suffix == ".pkl" and not p.exists() and p.with_suffix(".hwc").exists():
+        return p.with_suffix(".hwc")  # T-092: раздаётся компактный файл, pickle может и не быть
+    return p
 
 
 def text_roots(cfg: "Config") -> list[Path]:

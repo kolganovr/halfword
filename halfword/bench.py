@@ -224,7 +224,8 @@ def _pub_base(path: Path) -> BaseModel:
     if key not in _PUB:
         if not path.exists():
             raise SystemExit(f"нет файла общей модели: {path}")
-        _PUB[key] = BaseModel.load(path)
+        from .compact import load_base
+        _PUB[key] = load_base(path)
     return _PUB[key]
 
 

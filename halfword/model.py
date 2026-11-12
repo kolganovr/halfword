@@ -198,6 +198,10 @@ class BaseModel:
         hi = bisect.bisect_left(self.vocab, prefix + "￿")
         return lo, hi
 
+    def top_words(self, lo: int, hi: int, k: int) -> list[str]:
+        """k самых частых слов vocab[lo:hi]; при равенстве — раньше по алфавиту."""
+        return heapq.nlargest(k, self.vocab[lo:hi], key=self.uni.__getitem__)
+
 
 class UserModel:
     """Счётчики набранного руками. Хранятся только счёты, не сырой текст."""
@@ -390,12 +394,12 @@ class Predictor:
         if not prefix:  # по всему словарю — самый дорогой запрос, считается раз на модель
             top = getattr(self.base, "_top_all", None)
             if top is None:
-                top = self.base._top_all = heapq.nlargest(40, self.base.vocab, key=self.base.uni.__getitem__)
+                top = self.base._top_all = self.base.top_words(0, len(self.base.vocab), 40)
             return top
         top = self._uni_cache.get(prefix)
         if top is None:
             lo, hi = self.base.prefix_range(prefix)
-            top = heapq.nlargest(40, self.base.vocab[lo:hi], key=self.base.uni.__getitem__)
+            top = self.base.top_words(lo, hi, 40)
             if len(self._uni_cache) > 5000:
                 self._uni_cache.clear()
             self._uni_cache[prefix] = top

@@ -19,6 +19,7 @@ import webbrowser
 from . import config as C
 from . import panel
 from .caret import CaretLocator, SelectionTooLong
+from .compact import load_pub
 from .layout import LayoutDetector
 from .llm import LLM, on_ac_power
 from .model import DOC_WEIGHT, WORD_CH, WORD_RE, BaseModel, Predictor, Suggestion, UserModel, lex_best, parse_context
@@ -268,7 +269,7 @@ class App:
         def work():
             t0 = time.perf_counter()
             try:
-                pub = Predictor(BaseModel.load(path), self.predictor.user)  # тот же UserModel: учится один раз
+                pub = Predictor(load_pub(path), self.predictor.user)  # тот же UserModel: учится один раз
             except Exception:
                 log.exception("не загрузил общую модель %s", path)
                 return
