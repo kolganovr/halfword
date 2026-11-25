@@ -346,24 +346,54 @@ def build_arrays(base) -> tuple[dict, dict]:
     return arrays, meta
 
 
+def _src_stamp(path: Path) -> list[int]:
+    st = Path(path).stat()
+    return [st.st_size, st.st_mtime_ns]
+
+
 def convert(src: Path, dst: Path) -> dict:
     """pickle BaseModel → компактный файл. → meta. pickle читается только здесь, один раз, из своего файла."""
     from .model import BaseModel
+    stamp = _src_stamp(src)  # до чтения: подменили pickle во время перевода — следующая загрузка переведёт снова
     arrays, meta = build_arrays(BaseModel.load(Path(src)))
+    meta["src"] = stamp
     CompactBase.write(Path(dst), arrays, meta)
     return meta
 
 
-def load_pub(path: Path):
-    """Общая модель для программы: рядом с pickle лежит компактная копия — берём её; нет — один раз
-    переводим pickle в компактный файл (≈10 с и ~0.5 ГБ на время перевода), дальше читается только он."""
+def read_meta(path: Path) -> dict:
+    with open(path, "rb") as f:
+        if f.readline() != MAGIC:
+            raise ValueError(f"не компактная модель Halfword: {path}")
+        return json.loads(f.readline().decode("utf-8"))["meta"]
+
+
+def is_fresh(pkl: Path, hwc: Path) -> bool:
+    """Компактная копия соответствует pickle. По отпечатку (размер, mtime) исходника: откат на prev.pkl
+    возвращает файл со старым mtime, сравнение «копия новее» его бы пропустило (T-104)."""
+    try:
+        meta = read_meta(hwc)
+    except (OSError, ValueError):
+        return False
+    if "src" in meta:
+        return meta["src"] == _src_stamp(pkl)
+    return hwc.stat().st_mtime >= pkl.stat().st_mtime  # копии до T-104 без отпечатка
+
+
+def load_frozen(path: Path):
+    """Замороженная модель для программы (общая и своя, T-104): рядом с pickle лежит компактная копия —
+    берём её; нет или устарела — переводим pickle в отдельном процессе, дальше читается только она.
+    Словари pickle в памяти программы: своя модель ~200 МБ, общая ~420 МБ; в массивах в разы меньше."""
     path = Path(path)
     if path.suffix == ".pkl":
         hwc = path.with_suffix(".hwc")
-        if not hwc.exists() or hwc.stat().st_mtime < path.stat().st_mtime:
+        if not is_fresh(path, hwc):
             convert_in_subprocess(path, hwc)
         path = hwc
     return load_base(path)
+
+
+load_pub = load_frozen
 
 
 def convert_in_subprocess(src: Path, dst: Path):

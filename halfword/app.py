@@ -19,7 +19,7 @@ import webbrowser
 from . import config as C
 from . import panel
 from .caret import CaretLocator, SelectionTooLong
-from .compact import load_pub
+from .compact import load_frozen, load_pub
 from .layout import LayoutDetector
 from .llm import LLM, on_ac_power
 from .model import DOC_WEIGHT, WORD_CH, WORD_RE, BaseModel, Predictor, Suggestion, UserModel, lex_best, parse_context
@@ -308,7 +308,7 @@ class App:
             self.trainer.apply_pending()  # осталась отложенная — берём её
         if C.BASE_MODEL.exists():
             try:
-                return BaseModel.load(C.BASE_MODEL)
+                return load_frozen(C.BASE_MODEL)  # T-104: массивы вместо словарей pickle
             except Exception:
                 log.exception("base_model.pkl не читается — обучаю заново")
         else:
@@ -1313,13 +1313,14 @@ class App:
         return f"{text}, экономия {ev['prev_metric']:.1f} → {ev['metric']:.1f}%"
 
     def _reload_base(self):
-        """Прочитать base_model.pkl в потоке (pickle держит GIL, на главном потоке тормозил бы хук) и подменить."""
+        """Прочитать свою модель в потоке и подменить. pickle переводится в компактный файл отдельным процессом
+        (T-104): словари ~200 МБ не проходят через кучу программы и не дробят её при каждом переобучении."""
         self._base_seq += 1
         seq = self._base_seq
 
         def work():
             try:
-                base = BaseModel.load(C.BASE_MODEL)
+                base = load_frozen(C.BASE_MODEL)  # перевод pickle в отдельном процессе
                 warm = Predictor(base, UserModel())  # прогрев самого дорогого запроса — тоже не на главном потоке
             except Exception:
                 log.exception("не загрузил базовую модель")
