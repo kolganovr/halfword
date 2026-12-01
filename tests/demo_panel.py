@@ -4,6 +4,7 @@
 
 Печатает ссылку с токеном. Нужен для ревью и скриншотов панели без запуска Halfword и без личных данных.
 --empty — первый запуск: пустая статистика и журнал.
+--update — есть новая версия (плашка «Обновить» на главной), --update-auto — то же при автообновлении.
 --no-layout — словари раскладки «ещё грузятся» (детектора нет), --no-pair — в Windows нет пары раскладок:
 так видна строка о том, что исправление раскладки не работает.
 """
@@ -155,6 +156,7 @@ def make_app(empty: bool):
             me.llm_installing = "0%"
             __import__("threading").Thread(target=work, daemon=True).start()
     me._install_llm = install
+    add_updater(me)
     try:
         from halfword.trainer import Trainer
         me.trainer = Trainer(lambda ev: None)
@@ -162,6 +164,30 @@ def make_app(empty: bool):
     except Exception:  # noqa: BLE001
         pass
     return me
+
+
+def add_updater(me):
+    """Обновление (T-088) без git и сети: --update — есть новая версия; кнопки «Проверить» и «Обновить» играют сценарий."""
+    avail = {"commit": "a1b2c3d", "full": "a1b2c3d" * 5, "count": 3, "date": date.today().isoformat(),
+             "subject": "Плашка показывает слово целиком"} if any(a.startswith("--update") for a in sys.argv) else None
+    up = SimpleNamespace(busy="", state={"available": avail, "last_check": time.time() - 3600, "error": None, "dev": None})
+    me.cfg.auto_update = "--update-auto" in sys.argv or not avail
+    up.status = lambda: {"busy": up.busy, "available": up.state["available"], "error": None, "dev": None,
+                         "last_check": up.state["last_check"], "auto": bool(me.cfg.auto_update), "hour": 12, "updated": None}
+
+    def later(fn, s):
+        __import__("threading").Timer(s, lambda: me.cmds.put(fn)).start()
+
+    def check():
+        up.busy = "checking"
+        later(lambda: (setattr(up, "busy", ""), up.state.update(last_check=time.time())), 2)
+        return True
+
+    def apply():
+        up.busy = "updating"
+        later(lambda: (setattr(up, "busy", ""), up.state.update(available=None, last_check=time.time())), 4)
+        return True
+    me.updater, me._update_check_now, me._update_apply = up, check, apply
 
 
 def add_layout(me, cfg):

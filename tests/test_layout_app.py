@@ -216,6 +216,79 @@ class LayoutAppTest(unittest.TestCase):
         self.type_("ghbdtn ")
         self.assertEqual(self.field.text, "ghbdtn ")
 
+    def test_terminal_lagging_field_keeps_whole_chain(self):
+        """T-106: Claude Code в Windows Terminal: поле отстаёт на 2 нажатия и без пробела в конце — цепочка целиком."""
+        prompt = "─" * 40 + "\n❯ "
+        self.exe_name = "windowsterminal.exe"
+        self.me = self.make("auto")
+        self.me.cfg.layout_auto_off = []
+        self.me._update_gate()
+
+        def before(n):
+            s = (prompt + self.field.text[:-2]).rstrip(" ")
+            if not n or n > A.SYNC_CHARS:  # длинное чтение: экран без строки ввода, как в Windows Terminal
+                return "─" * 60
+            return s[-n:]
+        self.me.caret = SimpleNamespace(is_password=lambda h: False, text_before_caret=before)
+        self.me.need_check = True
+        for ch in "lf vj;tim ":
+            self.type_(ch)
+            self.me._sync_field()
+        self.assertEqual(self.field.text, "да можешь ")
+
+    def _field_caret(self):
+        self.me.caret = SimpleNamespace(is_password=lambda h: False,
+                                        text_before_caret=lambda n: self.field.text[-n:] if n else self.field.text)
+
+    def test_tab_layout_checks_field_before_erase(self):
+        """T-107: поле разошлось с буфером (терминал) — Tab не стирает по буферу, а пересчитывает исправление по полю."""
+        self.me = self.make("hint")
+        self._field_caret()
+        self.type_("ghbdtn")
+        self.assertEqual(self.show().replace, 6)
+        self.field.text = "ghbdtn ltkf"          # в поле больше, чем в буфере
+        self.me._accept()
+        self.assertEqual(self.field.text, "ghbdtn делать ")
+
+    def test_tab_layout_no_fix_in_field_erases_nothing(self):
+        self.me = self.make("hint")
+        self._field_caret()
+        self.type_("ghbdtn")
+        self.assertIsNotNone(self.show())
+        self.field.text = "ghbdtn 123"
+        self.me._accept()
+        self.assertEqual(self.field.text, "ghbdtn 123")
+
+    def test_terminal_lag_up_to_6_keeps_buffer(self):
+        """T-108: поле в терминале отстаёт на 0–6 символов вразнобой — буфер не теряет ни одной буквы."""
+        import random
+        prompt = "─" * 40 + "\n❯ "
+        phrase = "gj halfword (ye djn jgznm"
+        for seed in range(20):
+            rnd = random.Random(seed)
+            self.exe_name = "windowsterminal.exe"
+            self.me = self.make("hint")
+            self.field.text = ""
+            lag = [0]
+
+            def before(n):
+                s = (prompt + self.field.text[:len(self.field.text) - lag[0]]).rstrip(" ")
+                return "─" * 60 if not n or n > A.SYNC_CHARS else s[-n:]
+            self.me.caret = SimpleNamespace(is_password=lambda h: False, text_before_caret=before)
+            for ch in phrase:
+                self.type_(ch)
+                lag[0] = min(rnd.randint(0, 6), len(self.field.text))
+                self.me._sync_field()
+            self.assertTrue(self.me.buf.endswith(phrase), (seed, self.me.buf[-30:]))
+            self.assertTrue(self.me.sync_ok, seed)
+
+    def test_field_merge(self):
+        self.assertEqual(A.field_merge("──\n❯lf", "──\n❯ l"), "──\n❯ lf")    # поле отстало: дописали набранное
+        self.assertEqual(A.field_merge("ащк ", "for "), "for ")                  # другая раскладка: поле целиком
+        self.assertEqual(A.field_merge("❯ gj halfwor", "❯ gj ha", 12), "❯ gj halfwor")  # отстало на 5
+        self.assertEqual(A.field_merge("совсем другое", "текст поля"), "текст поля")
+        self.assertTrue(A.field_agrees("❯ lf ", "❯ lf"))                          # терминал срезал пробел
+
     def test_auto_not_on_enter(self):
         self.type_("ghbdtn")
         self.me._handle("enter")

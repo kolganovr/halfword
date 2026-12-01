@@ -14,6 +14,7 @@ venv/
 .pytest_cache/
 
 # Прочее
+halfword/_build.json
 *.log
 .env
 *.gguf

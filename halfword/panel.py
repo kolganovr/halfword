@@ -26,6 +26,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from . import config as C
+from . import version
 from .model import NUM, WORD_RE, parse_context
 
 log = logging.getLogger("halfword.panel")
@@ -124,6 +125,9 @@ SETTINGS = [
     _s("layout_auto_off", "Раскладка", "Программы без автозамены",
        "По одной на строку, например code.exe. Там само не исправляется, а подсказка ⇄ остаётся: "
        "в терминалах и редакторах кода набор часто и есть не слово.", "procs"),
+    _s("auto_update", "Общее", "Обновляться автоматически",
+       "Каждый день в 12:00 Halfword проверяет новую версию и ставит её сам, когда вы пару минут не печатаете: "
+       "перезапуск занимает несколько секунд. Выкл — на главной появится кнопка «Обновить».", "bool"),
     _s("learn", "Общее", "Дообучаться на наборе", "Запоминать слова, набранные руками (кроме паролей и чёрного списка).", "bool"),
     _s("accept_key", "Общее", "Клавиша принятия", "Tab или стрелка вправо.", "enum", choices=["tab", "right"],
        names={"tab": "Tab", "right": "→ стрелка вправо"}),
@@ -652,6 +656,10 @@ def build_status(app) -> dict:
           "exe_no_caret": app.stats.no_caret_apps(1).get(exe, 0) if exe else 0,
           "today": {k: t[k] for k in ("shown", "accepted", "saved")}}
     st["layout"] = layout_state(app)
+    st["version"] = version.status()
+    up = getattr(app, "updater", None)
+    if up is not None:
+        st["update"] = up.status()
     tr = train_state(app)
     if tr is not None:
         st["train"] = tr
@@ -834,6 +842,15 @@ class PanelServer:
                 if not hasattr(app, "_install_llm"):
                     raise PanelError("установка ИИ-модели недоступна в этой сборке", 501)
                 app._install_llm()  # сам ничего не делает, если модель уже есть или качается
+                return build_status(app)
+            return call_main(app, f)
+        if path in ("/api/update/check", "/api/update/apply"):
+            def f():
+                if getattr(app, "updater", None) is None:
+                    raise PanelError("обновление недоступно в этой сборке", 501)
+                started = app._update_check_now() if path.endswith("check") else app._update_apply()
+                if not started:
+                    raise PanelError("обновление уже идёт", 409)
                 return build_status(app)
             return call_main(app, f)
         if path == "/api/pause":

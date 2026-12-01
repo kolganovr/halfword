@@ -28,6 +28,20 @@ LLM_DIR = _HOME / ".halfword" / "llm"
 if not LLM_DIR.exists() and (_HOME / ".smart-type" / "llm").exists():  # прежнее имя проекта
     LLM_DIR = _HOME / ".smart-type" / "llm"
 SERVER_EXE = LLM_DIR / "bin" / "llama-server.exe"
+PROC_NAME = "halfword-llama.exe"  # так процесс модели видно в диспетчере задач
+
+
+def _named_exe(src: Path, name: str) -> Path:
+    """Копия src под своим именем, если её кто-то сделал и она свежая (рядом name.src с размером
+    и временем исходника, как пишет внешний proc_names.py). Иначе сам src."""
+    dst = src.with_name(name)
+    try:
+        st = src.stat()
+        if dst.exists() and dst.with_suffix(".src").read_text().strip() == f"{st.st_size}:{st.st_mtime_ns}":
+            return dst
+    except OSError:
+        pass
+    return src
 MODELS_DIR = LLM_DIR / "models"
 
 _job_handle = None
@@ -336,7 +350,7 @@ class LLM:
                 return
             logf = open(LLM_DIR / "server.log", "w", encoding="utf-8", errors="replace")
             self.proc = subprocess.Popen(
-                [str(SERVER_EXE), "-m", str(self.model), "--host", "127.0.0.1", "--port", str(self.port),
+                [str(_named_exe(SERVER_EXE, PROC_NAME)), "-m", str(self.model), "--host", "127.0.0.1", "--port", str(self.port),
                  "-c", str(self.ctx), "-t", str(self.threads), "-np", "1",
                  "--cache-ram", str(self.cache_ram_mb)],
                 stdout=logf, stderr=subprocess.STDOUT,

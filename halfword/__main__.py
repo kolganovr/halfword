@@ -1,4 +1,4 @@
-"""python -X utf8 -m halfword [run|setup [--light]|train|stats|usage [дней]|suggest "текст"]"""
+"""python -X utf8 -m halfword [run|setup [--light]|train|stats|usage [дней]|suggest "текст"|version|update [--check]]"""
 from __future__ import annotations
 
 import argparse
@@ -73,6 +73,38 @@ def cmd_run(_):
     main()
 
 
+def cmd_version(args):
+    from . import version
+    v = version.RUNNING
+    print(f"{version.label(v)}  (код {v['code']}, источник {v['source']})")
+
+
+def cmd_update(args):
+    from . import updater as U
+    up = U.Updater(C.Config.load)
+    st = up.check()
+    if st.get("error"):
+        print("Ошибка:", st["error"])
+        return 1
+    if st.get("dev"):
+        print("Обновление выключено:", st["dev"])
+        return 0
+    if not st.get("available"):
+        print("Стоит последняя версия.")
+        return 0
+    a = st["available"]
+    print(f"Новая версия {a['commit']} от {a['date']}: {a['subject']}")
+    if args.check:
+        return 0
+    up.apply()
+    print("Обновлено. Перезапустите Halfword (трей → «Выход», затем ярлык).")
+
+
+def cmd_relaunch(args):
+    from . import updater as U
+    U.relaunch(args.wait, args.verify, args.open)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="halfword")
     sub = ap.add_subparsers(dest="cmd")
@@ -83,10 +115,17 @@ def main():
     sub.add_parser("stats")
     u = sub.add_parser("usage")
     u.add_argument("days", nargs="?", type=int, default=None)
+    sub.add_parser("version", help="версия кода на диске (коммит, правки, отпечаток)")
+    up = sub.add_parser("update", help="проверить и поставить новую версию из GitHub (ветка stable)")
+    up.add_argument("--check", action="store_true", help="только проверить")
+    rl = sub.add_parser("relaunch", help="служебная: перезапуск после обновления")
+    rl.add_argument("--wait", type=int, default=0)
+    rl.add_argument("--verify", action="store_true")
+    rl.add_argument("--open", action="store_true")
     s = sub.add_parser("suggest")
     s.add_argument("text", nargs="+")
     args = ap.parse_args()
-    {"setup": cmd_setup, "train": cmd_train, "suggest": cmd_suggest, "stats": cmd_stats, "usage": cmd_usage, "run": cmd_run, None: cmd_run}[args.cmd](args)
+    return {"update": cmd_update, "relaunch": cmd_relaunch, "version": cmd_version, "setup": cmd_setup, "train": cmd_train, "suggest": cmd_suggest, "stats": cmd_stats, "usage": cmd_usage, "run": cmd_run, None: cmd_run}[args.cmd](args)
 
 
 if __name__ == "__main__":

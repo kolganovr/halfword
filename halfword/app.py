@@ -18,6 +18,8 @@ import webbrowser
 
 from . import config as C
 from . import panel
+from . import updater as U
+from . import version
 from .caret import CaretLocator, SelectionTooLong
 from .compact import load_frozen, load_pub
 from .layout import LayoutDetector
@@ -39,6 +41,8 @@ SAVE_EVERY_S = 120
 BUF_MAX = 2000
 SYNC_CHARS = 64        # сколько текста поля сверять с концом буфера после нажатия
 SYNC_LAG = 3           # поле может отставать от буфера на столько символов (приложение ещё не вставило)
+TERMINAL_LAG = 12      # в терминале (Claude Code рисует ввод сам) поле отстаёт сильнее: до 5–6 символов на быстром наборе (T-108)
+TERMINAL_EXES = {"windowsterminal.exe", "conhost.exe", "openconsole.exe", "wezterm-gui.exe", "alacritty.exe", "mintty.exe"}
 SYNC_GIVE_UP = 5       # столько расхождений подряд — поле отдаёт не тот текст, в этом окне больше не сверяем
 CYR_RE = re.compile(r"[А-Яа-яЁё]")
 LAYOUT_TAIL = 400      # сколько символов текста отдаём детектору раскладки (смотрит на последние слова)
@@ -84,14 +88,48 @@ def typed_after(buf: str, buf_off: int, text: str, off: int) -> str | None:
     return buf[cut:]
 
 
-def field_agrees(buf: str, field: str) -> bool:
-    """Конец буфера совпадает с текстом поля перед курсором (поле может отставать на SYNC_LAG символов)."""
-    for lag in range(SYNC_LAG + 1):
-        b = buf[:len(buf) - lag]
-        n = min(len(b), len(field))
-        if not n or b[-n:] == field[-n:]:
+def field_agrees(buf: str, field: str, lag_max: int = SYNC_LAG) -> bool:
+    """Конец буфера совпадает с текстом поля перед курсором (поле может отставать на lag_max символов).
+
+    Пробелы в конце не сравниваем: терминал (Windows Terminal) отдаёт строку без них — «❯ » приходит как «❯».
+    """
+    f = field.rstrip(" ")
+    if not f:
+        return True
+    for lag in range(lag_max + 1):
+        b = buf[:len(buf) - lag].rstrip(" ")
+        if not b:
+            if lag == 0:
+                return True  # буфер пуст: сверять не с чем
+            break  # отставание съело весь буфер — совпадение было бы пустым, не верим ему («ащк » и «for »)
+        n = min(len(b), len(f))
+        if b[-n:] == f[-n:]:
             return True
     return False
+
+
+def _nospace(s: str) -> str:
+    return s.replace(" ", "")
+
+
+def field_merge(buf: str, field: str, lag_max: int = SYNC_LAG) -> str:
+    """Буфер разошёлся с полем: взять поле, но дописать набранное, которого в нём ещё нет.
+
+    Поле отстаёт (Claude Code в терминале рисует нажатие с опозданием, на быстром наборе до 5–6 символов),
+    а прежде расхождение лечилось заменой буфера на поле — и каждый раз терялись последние набранные буквы
+    (T-106, T-108: «halfword» в буфере стало «halfrd»). Если конец поля совпадает с буфером без k последних
+    символов (сравниваем до 8 непробельных символов, не меньше 2), эти k символов дописываем.
+    Иначе поле — правда целиком (буквы в буфере другой раскладки после Alt+Shift: «ащк» вместо «for»).
+    """
+    f = field.rstrip(" ")
+    fs = _nospace(f)
+    for k in range(1, min(lag_max, len(buf)) + 1):
+        head = buf[:len(buf) - k].rstrip(" ")
+        hs = _nospace(head)
+        m = min(8, len(hs), len(fs))
+        if m >= 2 and fs[-m:] == hs[-m:]:
+            return f + buf[len(head):]
+    return field
 
 
 def accept_chunk(insert: str) -> str:
@@ -144,6 +182,9 @@ class App:
     _poll_job = None       # запланированный круг _poll (after id)
     _poll_ms = POLL_FAST_MS
     _activity = 0.0        # monotonic последнего события хука
+    updater = None         # U.Updater (T-088)
+    _update_at = 0.0
+    _update_told = None
 
     def __init__(self):
         self.cfg = C.Config.load()
@@ -217,6 +258,9 @@ class App:
         self._pub_seq = 0        # какая загрузка общей модели последняя
         self._pub_path = None    # файл общей модели, загруженной или грузящейся сейчас (None — выключена)
         self._sync_pub()
+        self.updater = U.Updater(lambda: self.cfg)  # T-088: обновление из ветки stable на GitHub
+        self._update_at = 0.0
+        self._update_told = None  # о какой новой версии уже сказали уведомлением
 
     def _apply_predictor_cfg(self):
         """Пороги и переключатели предсказателя из config (при запуске и после правки в панели)."""
@@ -472,8 +516,10 @@ class App:
         if not fix or not (fix.auto and fix.closed):
             return
         field = self.caret.text_before_caret(fix.erase + SYNC_LAG + 1)
-        if field and not field_agrees(self.buf, field):
+        if field and not field_agrees(self.buf, field, self._sync_lag()):
             log.debug("автозамена раскладки пропущена: поле не совпадает с буфером")
+            if DEBUG:
+                log.debug("  буфер %r, поле %r", self.buf[-16:], field[-16:])
             return
         if self.shared.gate_expired:
             return  # сторож гейта уже отпустил набранное после разделителя: стирать вслепую нельзя
@@ -624,7 +670,11 @@ class App:
         except Exception:
             log.exception("веб-панель не запустилась")
         self._start_tray()
-        log.info("запущено; вкл/выкл — Ctrl+Alt+F12 или иконка в трее")
+        self._update_started()
+        if os.environ.pop("HALFWORD_OPEN_PANEL", None):
+            self._open_panel()  # перезапуск после «Обновить» в панели: старая вкладка уже не пустит (новый ключ)
+        log.info("запущено; вкл/выкл — Ctrl+Alt+F12 или иконка в трее; версия %s (код %s)",
+                 version.label(version.RUNNING), version.RUNNING["code"])
         self.root.bind("<<HalfwordWake>>", self._wake_poll)
         self._poll_job = self.root.after(10, self._poll)
         threading.Thread(target=self._waker, daemon=True, name="poll-wake").start()
@@ -862,6 +912,12 @@ class App:
         if not s:
             send_key(vk, extended=vk == VK_RIGHT)
             return
+        if s.replace:
+            s = self._check_replace(s)
+            if s is None:
+                self.overlay.hide()
+                self.suggestion = None
+                return  # стирать вслепую нельзя: Tab проглочен, в поле ничего не меняем
         word = word and not s.replace  # замену слова (раскладка, сниппет) по кускам не принимаем
         chunk = accept_chunk(s.insert) if word else s.insert
         last = chunk == s.insert.rstrip()
@@ -899,6 +955,32 @@ class App:
                             new=not self.partial, word=word)
         self.partial = word and not last
         log.debug("принято (%s%s)", s.level, ", слово" if word else "")
+
+    def _check_replace(self, s):
+        """Перед тем как стереть s.replace символов, сверить их с концом поля.
+
+        Буфер в терминале теряет буквы (поле отстаёт, пересверка), и замена стирала по буферу: «gj halfword (ye…»
+        дало «gjпо halfrd (ну…» — буфер был без «wo», стёрлось на 2 символа меньше (T-107). Поле разошлось с
+        буфером — берём поле и заново спрашиваем детектор; не нашёл исправления — None, ничего не стираем.
+        """
+        gone = self.buf[-s.replace:].rstrip(" ")
+        field = self.caret.text_before_caret(max(SYNC_CHARS, s.replace + SYNC_LAG + 1))
+        if not field or not gone or field.rstrip(" ").endswith(gone):
+            return s
+        if DEBUG:
+            log.debug("  замена: буфер %r, поле %r", self.buf[-24:], field[-24:])
+        if s.level != "layout" or self.layout is None:
+            log.debug("замена отменена: поле не совпадает с буфером")
+            return None
+        full = self._consistent(self.caret.text_before_caret(self.cfg.context_read_chars) or field)
+        if not full.rstrip(" ").endswith(field.rstrip(" ")):
+            full = field
+        self._reset_buf(full)
+        self.usage.reset("resync")
+        text = self._layout_text()
+        s2 = self.predictor._layout_fix(text) if text else None
+        log.debug("замена по полю: %s", "пересчитана" if s2 else "исправления нет, отменена")
+        return s2
 
     def _layout_info(self, s, cyr: bool) -> dict:
         """Форма показанного исправления для журнала. Прежнее правило (детектор ещё грузится) — слово в одно «слово»."""
@@ -1230,15 +1312,16 @@ class App:
         if not field:
             return
         if reload:
+            field = self._consistent(field)
             # контекст после клика/смены окна; набранное после сброса, которого в поле ещё нет, — дописываем
             typed = self.buf
-            lag = next((k for k in range(min(SYNC_LAG, len(typed)) + 1)
-                        if field.endswith(typed[:len(typed) - k])), 0)
+            lag = next((k for k in range(min(self._sync_lag(), len(typed)) + 1)
+                        if field.rstrip(" ").endswith(typed[:len(typed) - k].rstrip(" "))), 0)
             self._reset_buf(field + (typed[len(typed) - lag:] if lag else ""))
             self.usage.reset("reload")
             log.debug("контекст из поля: %s симв.", len(field))
             return
-        if field_agrees(self.buf, field):
+        if field_agrees(self.buf, field, self._sync_lag()):
             self.sync_miss = 0
             return
         self.sync_miss += 1
@@ -1247,9 +1330,25 @@ class App:
             log.info("поле в %s не совпадает с набором — сверку в этом окне выключаю", self.exe)
             return
         full = self.caret.text_before_caret(self.cfg.context_read_chars) or field
+        if not full.rstrip(" ").endswith(field.rstrip(" ")):
+            full = field  # длинное чтение в терминале теряет строку ввода (T-106): верим короткому
         log.debug("буфер разошёлся с полем — перечитал %s симв.", len(full))
-        self._reset_buf(full)
+        if DEBUG:
+            log.debug("  буфер %r, поле %r, полное %r", self.buf[-16:], field[-16:], full[-16:])
+        self._reset_buf(field_merge(self.buf, full, self._sync_lag()))
         self.usage.reset("resync")
+
+    def _sync_lag(self) -> int:
+        """На сколько символов поле может отставать от набора в этом окне."""
+        return TERMINAL_LAG if self.exe in TERMINAL_EXES else SYNC_LAG
+
+    def _consistent(self, long: str) -> str:
+        """Длинное чтение поля сверить с коротким: Windows Terminal на 1500 символов отдаёт экран без последней
+        строки — без строки ввода, а на 64 — правильно (T-106). Не сходятся — берём короткое."""
+        short = self.caret.text_before_caret(SYNC_CHARS)
+        if short and not long.rstrip(" ").endswith(short.rstrip(" ")):
+            return short
+        return long
 
     def _insert(self, text: str, erase: int = 0):
         """Вставка по символу; нажатия за это время хук откладывает и повторяет после, а не вперемешку с текстом.
@@ -1395,7 +1494,8 @@ class App:
         """Всё, из чего собраны подписи меню: pystray на Windows перестраивает меню только по update_menu()."""
         return (self._state_line(), self._llm_status(),
                 self.trainer.state["running"] and self._train_status(),
-                self.typed_exe, self.llm.available, self.llm_installing, self.cfg.llm_enabled, self._pub_state())
+                self.typed_exe, self.llm.available, self.llm_installing, self.cfg.llm_enabled, self._pub_state(),
+                self.updater and (bool(self.updater.state.get("available")), self.updater.busy))
 
     def _refresh_tray(self):
         """Иконку, подсказку и меню трогаем только при смене состояния."""
@@ -1460,6 +1560,101 @@ class App:
                 self._init_layout()
         if now - self._train_check > 300:
             self._auto_train(now)
+        if self.updater is not None and now - self._update_at > 60:
+            self._update_at = now
+            self._update_tick()
+
+    # --- обновление (T-088) ---
+    def _bg(self, work, done=None, fail=None):
+        """work() в потоке; результат — done(r) на главном потоке, UpdateError — fail(e)."""
+        def run():
+            try:
+                r = work()
+            except U.UpdateError as e:
+                if fail:
+                    self.cmds.put(lambda: fail(e))
+                return
+            except Exception:
+                log.exception("обновление: сбой в потоке")
+                return
+            if done:
+                self.cmds.put(lambda: done(r))
+        threading.Thread(target=run, daemon=True, name="update").start()
+
+    def _update_started(self):
+        """После перезапуска: это та версия, что ставили? — сказать «обновлён»."""
+        try:
+            head = self.updater.git.run("rev-parse", "HEAD", check=False) if self.updater.state.get("pending") else None
+            done = self.updater.started(head)
+        except U.UpdateError:
+            return
+        if done:
+            self._notify("Halfword обновлён" + (f": {done['subject']}" if done.get("subject") else ""))
+
+    def _update_tick(self):
+        """Раз в минуту: пора проверять (12:00 или пропущено)? есть новая версия и можно ставить само? нет общей модели?"""
+        up = self.updater
+        if up.busy:
+            return
+        if up.due():
+            self._bg(up.check, self._on_update_check)
+            return
+        a = up.state.get("available")
+        if a and self.cfg.auto_update and up.state.get("failed") != a.get("full"):
+            idle = time.monotonic() - self._activity >= U.IDLE_BEFORE_RESTART_S
+            if idle and not self.trainer.state["running"] and not self.llm_installing:
+                self._update_apply(manual=False)
+            return
+        if up.need_pub():
+            self._bg(up.fetch_pub, self._on_pub_ready, lambda e: log.warning("общая модель: %s", e))
+
+    def _update_check_now(self) -> bool:
+        if self.updater.busy:
+            return False
+        self._bg(self.updater.check, lambda st: self._on_update_check(st, manual=True))
+        return True
+
+    def _on_update_check(self, st: dict, manual: bool = False):
+        a = st.get("available")
+        if a and not self.cfg.auto_update and self._update_told != a["full"]:
+            self._update_told = a["full"]
+            self._notify("Есть новая версия Halfword: панель → «Обновить»")
+        elif manual and st.get("error"):
+            self._notify("Обновление: " + st["error"][:150])
+        self._refresh_tray()
+
+    def _update_apply(self, manual: bool = True) -> bool:
+        """Поставить новую версию и перезапуститься (кнопка, трей или автообновление в простое)."""
+        if self.updater.busy:
+            return False
+        log.info("ставлю обновление")
+        self._bg(self.updater.apply, lambda st: self._update_restart(st, manual),
+                 lambda e: self._notify("Обновление не удалось: " + str(e)[:150]))
+        return True
+
+    def _update_restart(self, st: dict, manual: bool = False):
+        if not st.get("pending"):
+            self._refresh_tray()
+            return  # ставить было нечего
+        log.info("перезапуск после обновления")
+        try:
+            U.spawn_relaunch(os.getpid(), verify=True, open_panel=manual)
+        except OSError:
+            log.exception("не запустил перезапуск")
+            self._notify("Halfword обновлён: перезапустите его (трей → «Выход», затем ярлык)")
+            return
+        self.root.quit()
+
+    def _on_pub_ready(self, path):
+        """Общая модель скачана: один раз включить (дальше выключатель в трее и панели — за пользователем)."""
+        log.info("общая модель скачана: %s", path)
+        if not self.updater.state.get("pub_enabled_once"):
+            self.updater.state["pub_enabled_once"] = True
+            self.updater.save()
+            if not self.cfg.pub_fallback:
+                self._toggle_pub()
+                self._notify("Общая модель установлена: подсказок станет больше")
+        self._refresh_tray()
 
     def _toggle_pause(self):
         """Пауза на 1 час: подсказки выключены, config.enabled не трогаем; повторный клик снимает."""
@@ -1548,6 +1743,8 @@ class App:
             M("Установить ИИ-модель…", put(self._install_llm),
               visible=lambda _: not self.llm.available and not self.llm_installing),
             M("Переобучить сейчас", put(self._retrain), visible=lambda _: not self.trainer.state["running"]),
+            M("Обновить Halfword", put(lambda: self._update_apply(manual=False)),
+              visible=lambda _: bool(self.updater.state.get("available")) and not self.updater.busy),
             M("Отменить переобучение", lambda: self.trainer.cancel(), visible=running),
             SEP,
             M("Папка данных", lambda: os.startfile(C.DATA_DIR)),

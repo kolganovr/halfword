@@ -35,6 +35,8 @@ class FieldAgreesTest(unittest.TestCase):
         self.assertTrue(A.field_agrees("old\nHi", "Hi"))       # Enter не стирает буфер, поле — новое сообщение
         self.assertTrue(A.field_agrees("for i", "for "))       # поле ещё не вставило последний символ
         self.assertFalse(A.field_agrees("ащк ", "for "))       # не та раскладка
+        self.assertFalse(A.field_agrees("ащк ", "for ", 12))   # большое отставание (терминал) не делает их «согласными»
+        self.assertTrue(A.field_agrees("❯ gj halfwor", "❯ gj ha", 12))  # терминал отстал на 5 символов
 
 
 class AppFixesTest(unittest.TestCase):

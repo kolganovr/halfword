@@ -135,6 +135,11 @@ class Config:
     # интерфейс
     overlay_theme: str = "auto"     # auto (как Windows) | light | dark
     overlay_prefix: bool = True     # плашка показывает слово целиком: набранное бледно, дописываемое ярко (T-096)
+    # обновление (T-088): из ветки stable на GitHub, проверка в update_hour по часам ноутбука
+    auto_update: bool = True        # ставить само, когда не печатают; выкл — кнопка «Обновить» на главной панели
+    update_hour: int = 12
+    update_branch: str = "stable"
+    update_pub: bool = True         # скачать общую модель из релиза GitHub, если её нет, и один раз включить
     panel_port: int = 8768          # веб-панель на 127.0.0.1 (занят — пробуются следующие)
     blacklist: list[str] = field(default_factory=lambda: list(DEFAULT_BLACKLIST))
 

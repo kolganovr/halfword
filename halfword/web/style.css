@@ -109,6 +109,9 @@ nav#tabs a:focus-visible { outline-offset: -2px; }
 .nav-ink { position: absolute; left: 0; bottom: -1px; width: 1px; height: 2px; background: var(--accent);
            transform-origin: 0 0; transform: scaleX(0); transition: transform 320ms var(--ease); pointer-events: none; }
 
+.top-r { display: inline-flex; align-items: center; gap: 14px; }
+.ver { font: 500 12px/1 var(--mono); color: var(--faint); white-space: nowrap; cursor: default; }
+.ver.stale { color: var(--accent); background: var(--accent-soft); border: 1px solid currentColor; border-radius: 999px; padding: 4px 9px; }
 .conn { display: inline-flex; align-items: center; gap: 8px; font: 500 12px/1 var(--mono); color: var(--faint); white-space: nowrap; }
 .conn i { position: relative; width: 7px; height: 7px; border-radius: 50%; background: var(--bad); }
 .conn.live { color: var(--muted); }
@@ -298,6 +301,7 @@ table.tbl { border-collapse: collapse; width: 100%; }
 .banner { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
           padding: 14px 16px; border-radius: var(--r-2); background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
 .banner p { color: var(--fg); }
+.banner.upd { margin-bottom: 20px; }
 .banner .muted { font-size: 13px; }
 
 /* ---------- журнал ---------- */

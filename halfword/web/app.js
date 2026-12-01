@@ -226,6 +226,22 @@ const probe = debounce(async () => {
     }
   }
 }, 600);
+// версия: коммит и дата; «+правки» — код новее коммита; stale — код на диске поменялся после запуска
+function renderVersion(v) {
+  const el = document.getElementById("ver");
+  if (!el || !v) return;
+  const lines = [v.commit ? `коммит ${v.commit} от ${v.date || "?"}` : "без git: версия по отпечатку кода",
+                 v.dirty ? "есть правки сверх коммита" : "", `отпечаток кода ${v.code}`];
+  if (v.stale) {
+    el.textContent = "код обновлён — перезапусти";
+    lines.push(`на диске уже ${v.disk_code}: трей → «Выход», затем ярлык Halfword`);
+  } else {
+    el.textContent = v.label;
+  }
+  el.className = "ver" + (v.stale ? " stale" : "");
+  el.title = lines.filter(Boolean).join("\n");
+  el.hidden = false;
+}
 function connect() {
   const conn = document.getElementById("conn");
   if (es) es.close();
@@ -238,6 +254,7 @@ function connect() {
     if (!ok) return;
     lostBanner(null);
     status = st;
+    renderVersion(st.version);
     Object.values(live).forEach(fn => fn(st));
   });
   es.onerror = probe;
@@ -273,7 +290,8 @@ async function overview() {
   });
   pubBox[0].style.display = st.pub_available || st.pub_enabled ? "" : "none";
   const pauseRow = h("div", { class: "sys-row" }), exeRow = h("div", { class: "sys-row" });
-  const layRow = h("div", { class: "sys-row" });
+  const layRow = h("div", { class: "sys-row" }), updRow = h("div", { class: "sys-row" }), updBanner = h("div", {});
+  let updSig = "";
   layRow.style.display = "none";  // только когда исправление раскладки включено, но не работает
   const llmText = h("div", {}), diag = h("p", { class: "diag mono" }), acceptKey = h("kbd", {}, st.key);
   let sig = "";
@@ -316,7 +334,41 @@ async function overview() {
         h("div", { class: "sys-s" }, note)),
       h("button", { class: "btn sm ghost", onclick: () => blockExe(s.exe, !s.exe_blocked) }, s.exe_blocked ? "Включить здесь" : "Выключить здесь"));
   }
-  paint(st); live.ov = s => { paint(s); paintStart(s); };
+  // обновление (T-088): строка в «системе» и плашка с кнопкой сверху, когда есть новая версия
+  function paintUpdate(s) {
+    const u = s.update;
+    const next = JSON.stringify(u || null);
+    if (next === updSig) return;
+    updSig = next;
+    if (!u) { updRow.replaceChildren(); updBanner.replaceChildren(); return; }
+    const day = t => new Date(t * 1000).toLocaleDateString("ru-RU", { day: "numeric", month: "long" });
+    const when = u.last_check ? (new Date(u.last_check * 1000).toDateString() === new Date().toDateString()
+      ? "сегодня в " + hhmm(u.last_check) : day(u.last_check)) : "";
+    const a = u.available;
+    const doUpdate = async e => {
+      e.currentTarget.disabled = true;
+      const d = await act("/api/update/apply", {}, "Обновляю: Halfword перезапустится сам и откроет панель");
+      if (d) { status = d; paintUpdate(d); }
+    };
+    const busyText = { checking: "проверяю…", updating: "обновляю, сейчас перезапущусь…", pub: "скачиваю общую модель…" }[u.busy];
+    const sub = busyText || (a ? `есть новая версия от ${a.date ? day(Date.parse(a.date) / 1000) : "?"}` :
+      u.dev ? "выключено: " + u.dev : u.error ? "ошибка: " + u.error :
+      (when ? "стоит последняя версия · проверено " + when : "ещё не проверяли") +
+      (u.auto ? ` · само в ${u.hour}:00` : ""));
+    updRow.replaceChildren(h("div", {}, h("div", { class: "sys-t" }, "Обновление"), h("div", { class: "sys-s" }, sub)),
+      a ? h("button", { class: "btn sm primary", disabled: !!u.busy, onclick: doUpdate }, "Обновить")
+        : h("button", { class: "btn sm ghost", disabled: !!u.busy, onclick: async e => {
+            e.currentTarget.disabled = true;
+            const d = await act("/api/update/check", {}, "Проверяю обновления");
+            if (d) { status = d; paintUpdate(d); }
+          } }, "Проверить"));
+    updBanner.replaceChildren(...(a && !u.dev ? [h("div", { class: "banner upd" },
+      h("div", {}, h("p", {}, "Есть новая версия Halfword"),
+        h("div", { class: "muted" }, [a.subject, a.count ? `изменений: ${a.count}` : null].filter(Boolean).join(" · ") +
+          (u.auto ? " · поставится сама, когда вы пару минут не печатаете" : ""))),
+      h("button", { class: "btn primary", disabled: !!u.busy, onclick: doUpdate }, u.busy === "updating" ? "Обновляю…" : "Обновить"))] : []));
+  }
+  paint(st); paintUpdate(st); live.ov = s => { paint(s); paintStart(s); paintUpdate(s); };
 
   // «Начало работы»: пока не сделаны три шага — ИИ-модель, свои тексты, песочница. Можно скрыть.
   const startBox = h("div", { class: "start-box" });
@@ -428,10 +480,11 @@ async function overview() {
 
   const keyRow = (k, text) => [h("span", { class: "k" }, k), h("span", {}, text)];
   put(view,
+    updBanner,
     startBox,
     h("div", { class: "split" }, hero,
       h("div", { class: "panel sys" }, h("div", { class: "label" }, "система"), enBox[0], llmBox[0], pubBox[0],
-        h("div", { class: "sys-rows" }, pauseRow, layRow, exeRow), h("div", { class: "sys-foot" }, llmText))),
+        h("div", { class: "sys-rows" }, pauseRow, layRow, exeRow, updRow), h("div", { class: "sys-foot" }, llmText))),
     sec("По дням, 30 дней", segmented(METRICS, metric, v => { metric = v; drawChart(); }, "Показатель графика"), chart),
     ov.d30.typed || ov.d30.shown ? sec("Периоды", "принято / показано", periods) : null,
     layBox,
