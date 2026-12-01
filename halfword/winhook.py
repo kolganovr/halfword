@@ -185,8 +185,18 @@ def masked_alt_up(alt_vk: int):
     user32.SendInput(3, arr, ctypes.sizeof(INPUT))
 
 
+def vk_scan(vk: int) -> int:
+    """Скан-код клавиши (MAPVK_VK_TO_VSC). Без него у нажатия в Chromium пустой KeyboardEvent.code,
+    и Figma такой Backspace не стирает: исправление раскладки по Tab давало «cj[hfybnmсохранить» (T-112)."""
+    try:
+        return int(user32.MapVirtualKeyW(vk, 0)) & 0xFF
+    except Exception:
+        return 0
+
+
 def send_key(vk: int, scan: int = 0, extended: bool = False, extra: int = REPLAY):
     """Нажать и отпустить клавишу (по умолчанию как повтор: хук обработает её как набранную руками)."""
+    scan = scan or vk_scan(vk)
     arr = (INPUT * 2)()
     for j, flags in enumerate((0, 0x0002)):  # KEYUP
         arr[j].type = 1
@@ -198,7 +208,7 @@ def key_event(vk: int, up: bool, extended: bool = False):
     """Одно событие клавиши (вниз или вверх), помеченное MAGIC: хук его не увидит и не сочтёт набором."""
     arr = (INPUT * 1)()
     arr[0].type = 1
-    arr[0].ki = KEYBDINPUT(vk, 0, (0x0002 if up else 0) | (0x0001 if extended else 0), 0, MAGIC)
+    arr[0].ki = KEYBDINPUT(vk, vk_scan(vk), (0x0002 if up else 0) | (0x0001 if extended else 0), 0, MAGIC)
     user32.SendInput(1, arr, ctypes.sizeof(INPUT))
 
 
