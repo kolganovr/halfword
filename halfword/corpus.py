@@ -1,6 +1,7 @@
 """Сбор обучающего текста: .md и .txt из папок-источников, экспорт Telegram (только свои сообщения), сообщения Claude Code."""
 from __future__ import annotations
 
+import fnmatch
 import json
 import logging
 import os
@@ -41,14 +42,25 @@ def clean_markdown(text: str) -> str:
 TEXT_EXT = (".md", ".txt")
 
 
-def text_files(roots) -> list[tuple[Path, Path]]:
-    """(папка-источник, файл) для всех .md и .txt, в стабильном порядке."""
+def _skipped(name: str, skip) -> bool:
+    n = name.lower()
+    return any(fnmatch.fnmatchcase(n, p.lower()) for p in skip)
+
+
+def text_files(roots, skip=()) -> list[tuple[Path, Path]]:
+    """(папка-источник, файл) для всех .md и .txt, в стабильном порядке.
+
+    skip: шаблоны имён папок и файлов (fnmatch, без учёта регистра), которые не идут ни в обучение, ни в проверку.
+    Например, выгрузки логов и чатов: это не свой набор, а копии сообщений, которые и так учатся из других источников."""
+    skip = [p for p in (skip or ()) if p and p.strip()]
     out = []
     for root in roots:
         root = Path(root)
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
-            out += [(root, Path(dirpath) / f) for f in sorted(filenames) if f.lower().endswith(TEXT_EXT)]
+            dirnames[:] = sorted(d for d in dirnames
+                                 if d not in SKIP_DIRS and not d.startswith(".") and not _skipped(d, skip))
+            out += [(root, Path(dirpath) / f) for f in sorted(filenames)
+                    if f.lower().endswith(TEXT_EXT) and not _skipped(f, skip)]
     return out
 
 
@@ -57,8 +69,8 @@ def read_text_file(path: Path) -> str:
     return clean_markdown(raw) if path.suffix.lower() == ".md" else raw
 
 
-def iter_texts(roots) -> Iterator[str]:
-    for _root, path in text_files(roots):
+def iter_texts(roots, skip=()) -> Iterator[str]:
+    for _root, path in text_files(roots, skip):
         try:
             yield read_text_file(path)
         except OSError:

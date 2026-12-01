@@ -73,5 +73,19 @@ class ClaudeTest(unittest.TestCase):
             self.assertEqual([t for _w, t in claude_messages(Path(d))], ["первое", "второе", "смотри   вот"])
 
 
+class TextFilesSkipTest(unittest.TestCase):
+    def test_skip_patterns_drop_dirs_and_files(self):
+        from halfword.corpus import text_files
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for rel in ("заметка.md", "лог.export.txt", "Logs-2026-01/хроника.txt", "proj/logs-old/a.md", "proj/b.md"):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("текст", encoding="utf-8")
+            names = lambda skip: sorted(f.relative_to(root).as_posix() for _r, f in text_files([root], skip))
+            self.assertEqual(len(names(())), 5)
+            self.assertEqual(names(["logs-*", "*.export.txt", "  "]), ["proj/b.md", "заметка.md"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -34,7 +34,7 @@ KINDS = ("sent", "line", "space")
 
 
 def holdout_notes(every: int = 10) -> list[tuple[str, str]]:
-    files = [f for _root, f in text_files(C.text_roots(C.Config.load()))]
+    files = [f for _root, f in C.text_files_cfg(C.Config.load())]
     return [(f.stem, read_text_file(f)) for i, f in enumerate(files) if i % every == 0]
 
 

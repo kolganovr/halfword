@@ -149,6 +149,9 @@ SETTINGS = [
     _s("text_dirs", "Обучение", "Папки с вашими текстами",
        "По одной на строку: заметки, документы, черновики — файлы .md и .txt, вложенные папки тоже. "
        "Применится при следующем обучении.", "paths", **TRAIN),
+    _s("text_skip", "Обучение", "Не брать из папок",
+       "Шаблоны имён папок и файлов, по одному на строку, * — любые символы (например, logs-* или *.log.txt). "
+       "Для выгрузок логов и чатов: это не ваш набор. Применится при следующем обучении.", "patterns", **TRAIN),
     _s("train_auto", "Обучение", "Переобучать автоматически", "Раз в сутки на зарядке и в простое, если тексты изменились.", "bool", **TRAIN),
     _s("tg_weight", "Обучение", "Вес Telegram", "Множитель веса ваших сообщений; 0 — не брать. Применится при следующем обучении.",
        "float", min=0.0, max=20.0, step=0.5, **TRAIN),
@@ -199,6 +202,10 @@ def _coerce(spec: dict, v):
         if missing:
             raise ValueError("нет такой папки: " + missing[0])
         return out
+    if t == "patterns":
+        if not isinstance(v, list) or not all(isinstance(x, str) for x in v) or len(v) > 200:
+            raise ValueError("нужен список шаблонов")
+        return [x.strip() for x in v if x.strip()]
     if t == "procs":
         if not isinstance(v, list) or not all(isinstance(x, str) for x in v) or len(v) > 200:
             raise ValueError("нужен список программ")

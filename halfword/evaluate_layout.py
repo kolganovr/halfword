@@ -480,8 +480,7 @@ def load_tg(limit: int, seed: int) -> DataSet | None:
 
 
 def text_files_safe():
-    from .corpus import text_files
-    return text_files(C.text_roots(C.Config.load()))
+    return C.text_files_cfg(C.Config.load())
 
 
 def read_text_file_safe(f):

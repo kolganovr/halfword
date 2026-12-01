@@ -32,7 +32,8 @@ BELOW_NORMAL = 0x4000     # BELOW_NORMAL_PRIORITY_CLASS
 # --- пути (читаются в момент вызова: тесты подменяют C.*) ---
 def _paths() -> dict[str, str]:
     base = Path(C.BASE_MODEL)
-    return {"texts": [str(p) for p in C.text_roots(C.Config.load())], "telegram": str(C.TELEGRAM_DIR),
+    cfg = C.Config.load()
+    return {"texts": [str(p) for p in C.text_roots(cfg)], "skip": list(cfg.text_skip), "telegram": str(C.TELEGRAM_DIR),
             "claude": str(C.CLAUDE_DIR), "base": str(base),
             "new": str(base.with_name(base.stem + ".new" + base.suffix)),
             "prev": str(base.with_name(base.stem + ".prev" + base.suffix))}
@@ -127,7 +128,7 @@ def _current_unseen_md() -> bool:
 
 def sources_info(cfg) -> list[dict]:
     """[{key,label,count,enabled}] — число файлов по источникам, тексты не читаются."""
-    notes = len(text_files(C.text_roots(cfg)))
+    notes = len(C.text_files_cfg(cfg))
     tg = len(_tg_files(Path(C.TELEGRAM_DIR)))
     cl_dir = Path(C.CLAUDE_DIR)
     claude = len(list(cl_dir.rglob("*.jsonl"))) if cl_dir.is_dir() else 0
@@ -189,7 +190,7 @@ def _run(job: dict, q):
     texts: list = []
 
     # 1. тексты из папок (отложенные файлы в обучение не идут, их читаем отдельно для проверки)
-    files = text_files(P["texts"])
+    files = text_files(P["texts"], P.get("skip", ()))
     train_files = [f for root, f in files if not is_holdout(f, root, every)]
     hold_files = [f for root, f in files if is_holdout(f, root, every)]
     src["notes"] = {"files": len(train_files), "holdout": len(hold_files)}
@@ -521,7 +522,7 @@ class Trainer:
             return True
         ref += 1.0  # ts округлён, а файл могли сохранить за миг до запуска — он уже в модели
         try:
-            for _root, f in text_files(C.text_roots(C.Config.load())):
+            for _root, f in C.text_files_cfg(C.Config.load()):
                 if f.stat().st_mtime > ref:
                     return True
             tg = _tg_files(Path(C.TELEGRAM_DIR))

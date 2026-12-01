@@ -561,7 +561,7 @@ function barChart(box, daily, key) {
 // ---------- форма настроек: общая для «Настроек» и «Обучения» ----------
 function fmtValue(s, v) {
   if (s.type === "bool") return v ? "вкл." : "выкл.";
-  if (s.type === "paths" || s.type === "procs") return v && v.length ? v.join(", ") : "пусто";
+  if (s.type === "paths" || s.type === "procs" || s.type === "patterns") return v && v.length ? v.join(", ") : "пусто";
   if (s.type === "enum") return (s.names && s.names[v]) || v;
   return v == null ? "—" : String(v).replace(".", ",");
 }
@@ -585,9 +585,10 @@ function makeForm(d, opts = {}) {
       i = h("input", { type: "checkbox", role: "switch", checked: !!v, "aria-label": s.label });
       return [h("label", { class: "switch" }, i), i, () => i.checked, x => (i.checked = !!x)];
     }
-    if (s.type === "paths" || s.type === "procs") {
+    if (s.type === "paths" || s.type === "procs" || s.type === "patterns") {
       const procs = s.type === "procs";
-      i = h("textarea", { rows: procs ? 6 : 3, placeholder: procs ? "code.exe" : "C:\\Users\\вы\\Documents\\Заметки", "aria-label": s.label });
+      const ph = procs ? "code.exe" : s.type === "patterns" ? "logs-*" : "C:\\Users\\вы\\Documents\\Заметки";
+      i = h("textarea", { rows: procs ? 6 : 3, placeholder: ph, "aria-label": s.label });
       const set = x => (i.value = (x || []).join("\n"));
       set(v);
       return [i, i, () => i.value.split("\n").map(x => x.trim()).filter(Boolean), set];

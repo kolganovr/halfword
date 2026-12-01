@@ -18,7 +18,7 @@ SEP = " ,.;:!?)\n"
 
 
 def split_corpus(holdout_every: int = 10):
-    files = [f for _root, f in text_files(C.text_roots(C.Config.load()))]
+    files = [f for _root, f in C.text_files_cfg(C.Config.load())]
     train, test = [], []
     for i, f in enumerate(files):
         (test if i % holdout_every == 0 else train).append(f)

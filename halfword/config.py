@@ -42,11 +42,17 @@ def text_roots(cfg: "Config") -> list[Path]:
     return roots
 
 
+def text_files_cfg(cfg: "Config"):
+    """Файлы-источники с учётом text_skip."""
+    from .corpus import text_files
+    return text_files(text_roots(cfg), cfg.text_skip)
+
+
 def train_texts(cfg: "Config"):
     """Корпус базовой модели: тексты из папок-источников, сообщения Telegram с весом по давности, сообщения Claude Code."""
     from itertools import chain
     from .corpus import iter_claude, iter_telegram, iter_texts
-    return chain(iter_texts(text_roots(cfg)),
+    return chain(iter_texts(text_roots(cfg), cfg.text_skip),
                  iter_telegram(TELEGRAM_DIR, cfg.tg_half_life_years, cfg.tg_weight),
                  iter_claude(CLAUDE_DIR, cfg.claude_weight))
 
@@ -87,6 +93,7 @@ class Config:
     tg_weight: float = 4.0           # множитель к весу сообщения против строки заметок
     claude_weight: float = 0.0       # сообщения пользователя в Claude Code; 0 — не брать (на замерах лучше всего ×4)
     text_dirs: list[str] = field(default_factory=list)  # папки с вашими текстами (.md, .txt) для обучения
+    text_skip: list[str] = field(default_factory=list)  # шаблоны имён папок и файлов, которые не брать (выгрузки логов, чатов)
     # LLM (llama.cpp): модель в %USERPROFILE%\.halfword\llm\models
     llm_enabled: bool = True
     llm_model: str = "gemma-3-1b-pt-q4_k_m.gguf"   # лёгкий вариант: gemma-3-270m-q8_0.gguf
