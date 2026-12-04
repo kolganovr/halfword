@@ -335,6 +335,10 @@ def parse_context(text: str) -> tuple[str, str, str, bool, bool]:
     return seq[-2], seq[-1], prefix, sentence_start, ends_space
 
 
+# общая модель дописывает основу по прежнему порогу: с 0.50 у неё на стенде больше промахов (claude −1.6 п.п. верных, T-115)
+PUB_STEM_COVER = 0.60
+
+
 class Predictor:
     def __init__(self, base: BaseModel, user: UserModel | None = None):
         self.base = base
@@ -344,7 +348,7 @@ class Predictor:
         self.min_conf_next = 0.40     # предложить следующее слово после пробела
         self.min_conf_extra = 0.60    # продлить подсказку ещё словом
         self.min_support = 3          # сколько раз пара/тройка должна встретиться
-        self.stem_cover = 0.60        # общая основа для вариантов с такой суммарной вероятностью
+        self.stem_cover = 0.50        # общая основа для вариантов с такой суммарной вероятностью (0.60 → 0.50, T-115)
         # продлить подсказку следующими словами: на стенде вредит (Tab вставляет хвост целиком, неверный — портит
         # весь показ), выключено; было 2 при min_conf_extra 0.6
         self.max_extra_words = 0

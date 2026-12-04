@@ -24,7 +24,7 @@ from .caret import CaretLocator, SelectionTooLong
 from .compact import load_frozen, load_pub
 from .layout import LayoutDetector
 from .llm import LLM, on_ac_power
-from .model import DOC_WEIGHT, WORD_CH, WORD_RE, BaseModel, Predictor, Suggestion, UserModel, lex_best, parse_context
+from .model import DOC_WEIGHT, PUB_STEM_COVER, WORD_CH, WORD_RE, BaseModel, Predictor, Suggestion, UserModel, lex_best, parse_context
 from .overlay import Overlay
 from .stats import Stats
 from .trainer import Trainer
@@ -210,6 +210,7 @@ class App:
         self.buf_off = 0      # абсолютная позиция начала buf (буфер — скользящее окно BUF_MAX)
         self.history: dict[int, Suggestion] = {}  # показанные подсказки по id: Tab вставляет ту, что была на плашке
         self.shown_id = 0
+        self.hold = None  # (буфер, смещение, вставка) показанной подсказки n-грамм: держим, пока печатают ровно её (T-116)
         self.pending_reload = False  # перечитать текст поля перед курсором (после клика, стрелок, смены окна)
         self.sync_due = False        # после нажатия сверить буфер с полем: раскладка, автозамена
         self.sync_ok = True          # поле отдаёт честный текст (иначе в этом окне не сверяем)
@@ -314,6 +315,7 @@ class App:
             t0 = time.perf_counter()
             try:
                 pub = Predictor(load_pub(path), self.predictor.user)  # тот же UserModel: учится один раз
+                pub.stem_cover = PUB_STEM_COVER
             except Exception:
                 log.exception("не загрузил общую модель %s", path)
                 return
@@ -874,6 +876,7 @@ class App:
                     # слово, которое детектор считает опечаткой, не учится: без счёта отказов плашка была бы вечной
                     self._count_reject(s.fix, self._layout_info(s, s.fix.to_cyr))
             self.dismissed = True
+            self.hold = None
             self.usage.dismiss()
         elif kind == "layout_undo":
             return self._layout_undo()
@@ -900,6 +903,7 @@ class App:
         self.buf_off += len(self.buf) + 1
         self.buf = text[-BUF_MAX:]
         self.anchor = None
+        self.hold = None
         self.history.clear()
 
     def _accept(self, word: bool = False, vk: int = VK_TAB, sid: int | None = None):
@@ -1005,9 +1009,33 @@ class App:
             s = ng if ng and ng.level == "layout" else self._merge(ng, self._llm_suggestion())
         if s and s.level not in ("long", "layout", "snippet") and not self._worth_showing(s):
             s = None
+        if s is None:
+            s = self._held()
         if DEBUG:
             log.debug("suggest %.1f мс → %r (%s)", (time.perf_counter() - t0) * 1000, s and s.insert, s and s.level)
         return s
+
+    HOLD_SKIP = ("long", "layout", "snippet", "fix")
+
+    def _held(self):
+        """Остаток уже показанной подсказки, пока пользователь печатает ровно по ней (T-116).
+
+        Порог длины (min_insert_chars, fast_min_insert) отсекает новые короткие подсказки, но применялся и к
+        остатку на каждой букве: угаданное слово исчезало за 2 буквы до конца. Показанное не гасим, пока совпадает.
+        """
+        h = getattr(self, "hold", None)
+        if not h:
+            return None
+        text, off, s = h
+        typed = typed_after(self.buf, self.buf_off, text, off)
+        if typed is None or not s.insert.startswith(typed) or len(s.insert) <= len(typed):
+            self.hold = None
+            return None
+        rest = s.insert[len(typed):]
+        if not rest.strip():
+            return None  # осталась одна пробельная часть: нечего принимать
+        return Suggestion(insert=rest, word=s.word, confidence=s.confidence, level=s.level,
+                          whole_word=s.whole_word)
 
     def _fast(self) -> bool:
         """Быстрый набор: медиана последних пауз меньше порога и печатаешь прямо сейчас."""
@@ -1242,6 +1270,7 @@ class App:
             self.history.pop(self.shown_id - 8, None)
         self.shared.shown_id = self.shown_id
         self.suggestion = s
+        self.hold = None if s.replace or s.level in self.HOLD_SKIP else (self.buf, self.buf_off, s)
         self.shared.variants = len(self.variants) if long else 0  # Alt+↓ — только когда видна ✦✦
         self.shared.shown_seq = seq
         self.shared.visible = True

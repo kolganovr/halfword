@@ -34,7 +34,7 @@ from .corpus import claude_messages, iter_telegram, read_text_file, telegram_mes
 from . import noise as N
 from . import typo
 from .evaluate import simulate
-from .model import BaseModel, Predictor, UserModel
+from .model import PUB_STEM_COVER, BaseModel, Predictor, UserModel
 from .trainer import is_holdout
 
 HOLDOUT_SHARE = 0.1
@@ -207,6 +207,7 @@ def make_predictor(base: BaseModel, cfg, overrides: dict | None = None) -> Predi
         q.min_conf_word, q.min_conf_next, q.min_support = cfg.pub_min_conf_word, cfg.pub_min_conf_next, cfg.pub_min_support
         q.short_penalty, q.min_insert, q.next_min_tri = p.short_penalty, p.min_insert, p.next_min_tri
         q.doc_weight, q.banned = p.doc_weight, p.banned
+        q.stem_cover = PUB_STEM_COVER
         for k, v in (overrides or {}).items():
             if k.startswith("pub."):
                 if not hasattr(q, k[4:]):

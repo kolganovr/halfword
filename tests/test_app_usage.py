@@ -69,6 +69,62 @@ class AppUsageTest(unittest.TestCase):
             self.assertGreater(rows[0]["match"] - rows[0]["acc"], len(" сделать докум"))  # до Tab печатал руками
 
 
+class HeldSuggestionTest(unittest.TestCase):
+    """T-116: показанная подсказка не гаснет, пока печатают ровно по ней, хотя остаток короче порога длины."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        me = self.me = make_app(Path(self.tmp.name))
+        me.cfg.min_insert_chars = me.predictor.min_insert = 3
+        me.predictor.max_extra_words = 0
+        me._handle("char", "x")
+        me._reset_buf()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _type(self, text):
+        for ch in text:
+            self.me._handle("char", ch)
+            self.me.anchor = (100, 100, 20, self.me._end())
+            self.me._show_now()
+        return self.me.suggestion and self.me.suggestion.insert
+
+    def test_short_rest_stays_while_typing_it(self):
+        self.assertEqual(self._type("нужно сделать докум"), "ент")
+        self.assertEqual(self._type("е"), "нт")   # 2 < 3, но это продолжение показанной
+        self.assertEqual(self._type("н"), "т")
+        self.assertIsNone(self._type("т"))         # слово допечатано
+
+    def test_new_short_suggestion_not_shown(self):
+        me = self.me
+        me.buf = "нужно сделать докуме"            # подсказку раньше не показывали
+        self.assertIsNone(me._suggest())
+
+    def test_diverged_drops_hold(self):
+        self.assertEqual(self._type("нужно сделать докум"), "ент")
+        self.assertIsNone(self._type("а"))         # пишут другое слово
+        me = self.me
+        me.buf = "нужно сделать докуме"
+        self.assertIsNone(me._suggest())           # прежний показ не воскресает
+
+    def test_dismissed_not_held(self):
+        self.assertEqual(self._type("нужно сделать докум"), "ент")
+        self.me._handle("dismiss")
+        self.me.dismissed = False                  # следующее слово снимает отказ; прежний показ не вернётся
+        self.assertIsNone(self.me._held())
+
+    def test_fast_typing_keeps_shown(self):
+        me = self.me
+        self.assertEqual(self._type("нужно сделать доку"), "мент")
+        me.cfg.fast_typing_ms, me.cfg.fast_min_insert = 10_000, 4
+        me.gaps, me.last_key = [50, 50, 50], time.time()
+        me._handle("char", "м")
+        me.gaps, me.last_key = [50, 50, 50], time.time()
+        me._show_now()
+        self.assertEqual(me.suggestion.insert, "ент")   # 3 < 4 на быстром наборе, но уже показана
+
+
 class FixSuggestionTest(unittest.TestCase):
     """Исправление опечатки в начале слова (level fix): плашка, принятие, журнал, фильтр быстрого набора."""
     CORPUS = ["Кортавель готов. Кортавели на визу. Кортавелей много. Кортавеля нет.",

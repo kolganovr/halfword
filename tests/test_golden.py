@@ -26,7 +26,8 @@ def cases() -> list:
     base = BaseModel.train(train)
     p = bench.make_predictor(base, cfg, {"min_conf_word": 0.35, "short_penalty": 0.07,
                                          "max_extra_words": 2, "min_insert": 2,
-                                         "lex_weight": 0.0})  # настройки эталона (min_insert 2 — до D-046; словарь — после)
+                                         "lex_weight": 0.0, "stem_cover": 0.6,
+                                         "min_conf_next": 0.4})  # настройки эталона (основа и след. слово — до T-115) (min_insert 2 — до D-046; словарь — после)
     rng = random.Random(7)
     words = _made_up_words(rng, 300)
     # личный словарь: выдуманные слова и фразы из корпуса
