@@ -20,10 +20,13 @@ TEXTS_DIR = DATA_DIR / "texts"          # сюда можно просто по�
 TELEGRAM_DIR = DATA_DIR / "telegram"    # сюда класть папку экспорта Telegram (result.json)
 CLAUDE_DIR = Path.home() / ".claude" / "projects"  # сообщения пользователя в Claude Code
 PUB_MODEL = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".halfword" / "pub_model.pkl"  # не личное
+PUB_SMALL = PUB_MODEL.with_name("pub_model_s.hwc")  # ужатая общая модель (D-058): по умолчанию, если скачана
 
 
 def pub_model_path(cfg: "Config") -> Path:
     """Файл общей модели (T-091): из настройки pub_model или по умолчанию в %USERPROFILE%/.halfword."""
+    if not cfg.pub_model and PUB_SMALL.exists():
+        return PUB_SMALL  # ужатая вдвое легче в памяти при той же экономии (D-058, D-060)
     p = Path(os.path.expandvars(cfg.pub_model)).expanduser() if cfg.pub_model else PUB_MODEL
     if p.suffix == ".pkl" and not p.exists() and p.with_suffix(".hwc").exists():
         return p.with_suffix(".hwc")  # T-092: раздаётся компактный файл, pickle может и не быть

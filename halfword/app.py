@@ -1685,6 +1685,7 @@ class App:
             if not self.cfg.pub_fallback:
                 self._toggle_pub()
                 self._notify("Общая модель установлена: подсказок станет больше")
+        self._sync_pub()  # уже включена (была полная) — перейти на скачанную ужатую
         self._refresh_tray()
 
     def _toggle_pause(self):

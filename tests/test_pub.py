@@ -4,6 +4,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from halfword import app as A
 from halfword import bench as B
@@ -76,9 +77,12 @@ class BenchPubTest(unittest.TestCase):
 
     def test_pub_model_path(self):
         cfg = C.Config()
-        self.assertEqual(C.pub_model_path(cfg), C.PUB_MODEL)
-        cfg.pub_model = "x/pub.pkl"
-        self.assertEqual(C.pub_model_path(cfg), Path("x/pub.pkl"))
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(C, "PUB_SMALL", Path(d) / "pub_model_s.hwc"):
+            self.assertEqual(C.pub_model_path(cfg), C.PUB_MODEL)
+            C.PUB_SMALL.write_bytes(b"x")  # ужатая скачана — по умолчанию она
+            self.assertEqual(C.pub_model_path(cfg), C.PUB_SMALL)
+            cfg.pub_model = "x/pub.pkl"
+            self.assertEqual(C.pub_model_path(cfg), Path("x/pub.pkl"))
 
 
 class AppPubTest(unittest.TestCase):

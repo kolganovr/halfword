@@ -42,8 +42,10 @@ SMOKE = ("-X", "utf8", "-c", "import halfword.app, halfword.panel, halfword.upda
 
 # общая модель: (адрес, sha256, размер); файл — тот же, что ищет config.pub_model_path
 PUB_TAG = "pub-model-1"
-PUB_FILE = (f"https://github.com/kolganovr/halfword/releases/download/{PUB_TAG}/pub_model.hwc",
-            "acb213c3eb5f07324705d1dbf56698e07af57573b5674c784676122a29960a5f", 53_013_130)
+# ужатая (D-058: слова от 20 вхождений, пары от 25, тройки от 25): +26 МБ памяти вместо +53 при той же экономии;
+# полная pub_model.hwc остаётся в том же релизе, её берёт тот, кто указал путь в настройке pub_model
+PUB_FILE = (f"https://github.com/kolganovr/halfword/releases/download/{PUB_TAG}/pub_model_s.hwc",
+            "1c6e88853bda30361f3bce1c7433a0a6130fc6dcb9c560ff93699f729f1f630c", 25_085_988)
 
 
 class UpdateError(Exception):
@@ -288,14 +290,16 @@ class Updater:
     # --- общая модель ---
     def need_pub(self) -> bool:
         cfg = self.cfg_get()
-        return bool(getattr(cfg, "update_pub", True)) and not C.pub_model_path(cfg).exists() \
+        # без своего пути — ждём ужатую, даже если полная уже есть: после загрузки программа перейдёт на неё
+        missing = not C.PUB_SMALL.exists() if not cfg.pub_model else not C.pub_model_path(cfg).exists()
+        return bool(getattr(cfg, "update_pub", True)) and missing \
             and not self.state.get("pub_failed_at", 0) > time.time() - 86400
 
     def fetch_pub(self, dest: Path | None = None) -> Path:
         """Скачать общую модель (sha256 сверяется). Сертификат не прошёл в Python (D-052) — через curl.exe."""
         from . import setup_llm as S
         url, sha, size = PUB_FILE
-        dest = Path(dest or C.PUB_MODEL.with_suffix(".hwc"))
+        dest = Path(dest or C.PUB_SMALL)
         with self.lock:
             if self.busy:
                 raise UpdateError("уже идёт: " + self.busy)
