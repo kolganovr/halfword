@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Halfword: попробовать подсказки в браузере</title>
+<meta name="description" content="Подсказки при наборе текста, как в телефоне, только в любом приложении Windows. Попробуйте общую модель Halfword прямо в браузере, без установки.">
+<meta name="theme-color" content="#0f0e0c">
+<link rel="icon" href="data:,">
+<link rel="preload" href="fonts/onest-cyrillic-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="./">Halfword</a>
+  <a class="toplink" href="https://github.com/kolganovr/halfword">Код на GitHub</a>
+</header>
+
+<main>
+  <section class="hero">
+    <h1>Понимает с полуслова</h1>
+    <p class="lead">Halfword подсказывает продолжение слова при наборе в любом приложении Windows. Здесь можно попробовать его общую модель, прямо в браузере.</p>
+  </section>
+
+  <section class="play" aria-label="Песочница">
+    <div class="editor" id="editor">
+      <div class="mirror" id="mirror" aria-hidden="true"></div>
+      <p class="saved" id="saved" hidden>Сэкономлено нажатий: <b id="savedN">0</b></p>
+      <textarea id="input" spellcheck="false" autocomplete="off" autocapitalize="sentences"
+        aria-describedby="hint" placeholder="Начните печатать по-русски, например: Добрый" disabled></textarea>
+    </div>
+
+    <div class="chips" id="chips" aria-label="Варианты слова"></div>
+    <div class="bar">
+      <p class="hint" id="hint" aria-live="polite">Загружаю словарь…</p>
+    </div>
+    <div class="load" id="load" role="progressbar" aria-label="Загрузка словаря" aria-valuemin="0" aria-valuemax="100"><i id="loadFill"></i></div>
+
+    <div class="try">
+      <span class="try-label">Начать с фразы:</span>
+      <button type="button" data-text="Добрый ">Добрый…</button>
+      <button type="button" data-text="Мы обсудили этот вопрос на прошлой ">Мы обсудили этот вопрос на прошлой…</button>
+      <button type="button" data-text="К со">К со…</button>
+      <button type="button" data-text="Где нах">Где нах…</button>
+    </div>
+  </section>
+
+  <section class="diff">
+    <h2>Здесь не весь Halfword</h2>
+    <div class="cols">
+      <div>
+        <h3>В песочнице</h3>
+        <ul>
+          <li>Общая модель на открытых русских текстах</li>
+          <li>Дописывает слово и предлагает следующее</li>
+          <li>Под полем три варианта слова: нажмите любой, и он вставится</li>
+          <li>Работает в браузере, текст никуда не уходит</li>
+        </ul>
+      </div>
+      <div>
+        <h3>В приложении ещё</h3>
+        <ul>
+          <li>Учится на ваших текстах и переписке</li>
+          <li>Исправляет раскладку: ghbdtn станет "привет"</li>
+          <li>Исправляет опечатки</li>
+          <li>Нейросеть Gemma 3 1B дописывает фразу целиком</li>
+          <li>Работает везде, где вы печатаете: почта, мессенджеры, Word, браузер</li>
+          <li>Без интернета, всё остаётся на вашем компьютере</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="numbers">
+      <div class="big">
+        <div><span class="n">на 14-18%</span><span class="of">меньше нажимать клавиши<br>с общей моделью, как здесь</span></div>
+        <div><span class="n hi">на 16-22%</span><span class="of">меньше нажимать клавиши<br>когда модель обучена на ваших текстах</span></div>
+      </div>
+      <p class="note">Замер на моих сообщениях в Telegram и переписке с AI-ассистентом, которых модель не видела при обучении</p>
+    </div>
+  </section>
+
+  <section class="shot">
+    <h2>Так это выглядит в Windows</h2>
+    <img src="demo.webp" width="960" height="540" loading="lazy" decoding="async"
+      alt="Halfword в работе: серая плашка с подсказкой у курсора, Tab вставляет текст">
+    <p><a href="https://github.com/kolganovr/halfword#установка">Установить Halfword</a>: три команды в терминале, нужен Python 3.10+.</p>
+  </section>
+</main>
+
+<footer class="foot">
+  <p>Halfword, код под лицензией MIT. Общая модель содержит только счётчики слов, не тексты. Частотные словари из wordfreq (лицензия в model/LEXICON_LICENSE). Получена из <a href="https://tatoeba.org">Tatoeba</a> (CC BY 2.0 FR, авторы предложений указаны на tatoeba.org) и <a href="https://huggingface.co/datasets/HuggingFaceFW/fineweb-2">FineWeb-2</a> (ODC-By 1.0, с учётом <a href="https://commoncrawl.org/terms-of-use">условий Common Crawl</a>).</p>
+</footer>
+</body>
+</html>
