@@ -30,6 +30,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import config as C
+from . import rerank
 from .corpus import claude_messages, iter_telegram, read_text_file, telegram_messages, text_files
 from . import noise as N
 from . import typo
@@ -196,6 +197,7 @@ def make_predictor(base: BaseModel, cfg, overrides: dict | None = None) -> Predi
     p.morph_bonus = cfg.morph_bonus
     p.banned = {w.lower() for w in cfg.banned_words}
     p.lexicons = typo.default_lexicons()  # в приложении — словари детектора раскладки
+    p.rerank = rerank.load_score() if getattr(cfg, "rerank", False) else None  # D-060
     for k, v in (overrides or {}).items():
         if k.startswith("pub."):
             continue

@@ -17,6 +17,7 @@ import tkinter as tk
 import webbrowser
 
 from . import config as C
+from . import rerank
 from . import panel
 from . import updater as U
 from . import version
@@ -271,6 +272,7 @@ class App:
         p.min_insert = cfg.min_insert_chars
         p.next_min_tri = cfg.next_min_tri
         p.doc_weight = DOC_WEIGHT if cfg.doc_cache else 0.0
+        p.rerank = rerank.load_score() if getattr(cfg, "rerank", True) else None  # T-086, D-060
         p.layout_fix = self._layout_mode() != "off"
         if self.layout:
             self.layout.never = {w.lower() for w in cfg.layout_never}

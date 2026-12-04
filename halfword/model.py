@@ -9,6 +9,7 @@ from __future__ import annotations
 import bisect
 from array import array
 import heapq
+import math
 import os
 import json
 import pickle
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Iterable
 
 from . import morph, typo
+from . import rerank as RR
 from .layout import LayoutDetector, LayoutFix
 
 WORD_CH = r"0-9A-Za-zÀ-ÿА-Яа-яЁё"
@@ -392,6 +394,15 @@ class Predictor:
         self._doc_bi: dict[str, Counter] = {}
         self._uni_cache: dict[str, list[str]] = {}
         self._ckey = self._cver = None
+        # T-086, D-060: решающая модель поверх вариантов своих n-грамм, общей модели и словаря;
+        # rerank — функция оценки (rerank.load_score), None — выключено
+        self.rerank = None
+        self.rr_t_rep = 0.4     # заменить показанное слово, если другое вероятнее от стольких
+        self.rr_margin = 0.05   # ... и на столько выше показанного
+        self.rr_t_new = 0.4     # показать, когда обычная логика молчит
+        self.rr_min_rest = 3    # ... если дописать не меньше стольких букв
+        self.rr_hist = RR.History()
+        self._last_dist = None
         self._uni_top("")  # прогрев: самый дорогой запрос
 
     def _uni_top(self, prefix: str) -> list[str]:
@@ -737,7 +748,54 @@ class Predictor:
                 s.level = "pub"
         if s is None and lex and not self.lex_before_pub:
             s = self._lex(prefix, sent_start)
+        if self.rerank is not None and text.strip() and (s is None or (s.level in RR.LEVELS and not s.replace)):
+            s = self._rerank_pick(text, c2, c1, prefix, sent_start, s)
         return s
+
+    # --- решающая модель (T-086, D-060) ---
+    def _dist_key(self, c2: str, c1: str, prefix: str) -> tuple:
+        return (c2, c1, prefix.lower(), self.user.version, id(self.banned), len(self.banned))
+
+    def _cand_dist(self, c2: str, c1: str, prefix: str) -> tuple:
+        """Топ-10 вариантов с опорой: из _complete этого же запроса, иначе посчитать."""
+        key = self._dist_key(c2, c1, prefix)
+        if self._last_dist is None or self._last_dist[0] != key:
+            dist, sup, sup3 = self._dist(c2, c1, prefix, top=RR.K)
+            self._last_dist = (key, dist, sup, sup3)
+        return self._last_dist[1][:RR.K], self._last_dist[2], self._last_dist[3]
+
+    def _lex_list(self, prefix: str) -> list[tuple[str, float]]:
+        low = prefix.lower().replace("ё", "е")
+        if not prefix or self.lexicons is None or len(low) < self.lex_min_prefix or not low.isalpha():
+            return []
+        if low not in self._lex_cache:
+            if len(self._lex_cache) > 5000:
+                self._lex_cache.clear()
+            lexs = self.lexicons
+            lex = lexs[0] if CYR_TAIL_RE.search(low[-1]) else lexs[1] if len(lexs) > 1 else None
+            self._lex_cache[low] = lex_best(lex, low, self.banned) if lex is not None else []
+        return self._lex_cache[low][:RR.K]
+
+    def _rerank_pick(self, text: str, c2: str, c1: str, prefix: str, sent_start: bool,
+                     s: Suggestion | None) -> Suggestion | None:
+        words, X = RR.features(self, text, c2, c1, prefix, sent_start, s)
+        if not words:
+            return s
+        score = self.rerank
+        sc = [score(x) for x in X]
+        j = max(range(len(sc)), key=sc.__getitem__)
+        pj = 1.0 / (1.0 + math.exp(-sc[j]))
+        if s is not None:
+            if X[j][24]:
+                return s
+            pb = max((sc[i] for i in range(len(sc)) if X[i][24]), default=None)
+            pb = 1.0 / (1.0 + math.exp(-pb)) if pb is not None else 0.0
+            if not (pj >= self.rr_t_rep and pj - pb >= self.rr_margin):
+                return s
+        elif pj < self.rr_t_new or len(words[j]) - len(prefix) < self.rr_min_rest:
+            return None
+        word = match_case(self.surface(words[j]), prefix, sent_start)
+        return Suggestion(insert=word[len(prefix):], word=word, confidence=pj, level="rr", whole_word=True)
 
     def _lex(self, prefix: str, sent_start: bool) -> Suggestion | None:
         """Дописать слово по частотному словарю языка: запасной уровень, когда все модели молчат."""
@@ -818,7 +876,9 @@ class Predictor:
 
     def _complete(self, c2: str, c1: str, prefix: str, sent_start: bool) -> Suggestion | None:
         """Дописать слово или следующее по префиксу, как набрано."""
-        dist, sup, sup3 = self._dist(c2, c1, prefix, top=8)  # лидер и до 8 вариантов для общей основы
+        dist, sup, sup3 = self._dist(c2, c1, prefix, top=RR.K)  # лидер и до 8 вариантов для общей основы
+        self._last_dist = (self._dist_key(c2, c1, prefix), dist, sup, sup3)  # пул решающей модели (топ-10)
+        dist = dist[:8]
         if not dist:
             return None
         low = prefix.lower()
@@ -870,6 +930,7 @@ class Predictor:
         if prefix and not prefix.isdigit():
             if self.layout is not None and self.layout.is_wrong_layout(prefix):
                 return None  # «ghbdtn» вместо «привет» — не слово, учить нечего
+            self.rr_hist.add(prefix.lower())
             self.user.learn(c2, c1, prefix)
             return c2, c1, prefix
         return None
