@@ -37,7 +37,7 @@ TEMPLATES = (
     "без {en} никак", "к {en} и к {en}", "до {en} ещё рано", "вот {en} и всё", "ну {en} же",
     "i need {ru} чтобы", "i need {ru} and {ru}", "it is {ru} or {ru}", "we go to {ru} on {ru}",
     "my {ru} is ok", "so {ru} at {ru}", "do it {ru} if {ru}", "a {ru} on a {ru}", "to {ru} or not",
-    "is it {ru} or {ru}", "in {ru} we go", "at {ru} or in {ru}", "by {ru} or {ru}", "of {ru} and {ru}",
+    "is it {ru} or {ru}", "in {ru} we go", "at {ru} or in {ru}", "by {ru} or {ru}", "for {ru} and {ru}",
 )
 _RU_WORD = re.compile(r"^[а-яё]{3,}$")
 _EN_WORD = re.compile(r"^[a-z]{3,}$")

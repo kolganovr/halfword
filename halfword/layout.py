@@ -14,7 +14,7 @@ import re
 from array import array
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -25,6 +25,25 @@ EN_KEYS = "`qwertyuiop[]asdfghjkl;'zxcvbnm,./" + '~QWERTYUIOP{}ASDFGHJKL:"ZXCVBN
 RU_KEYS = "ёйцукенгшщзхъфывапролджэячсмитьбю." + "ЁЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ," + '"№;:?/'
 
 CYR = "А-Яа-яЁё"
+# после этих английских слов одна буква — обозначение («type c», «plan b», «vitamin d»), а не «и», «с», «в»
+LABEL_WORDS = frozenset("type plan vitamin class grade side option point part version level section tier group "
+                        "item case variant step phase stage round sheet row column table figure fig app page".split())
+# технический токен, набранный в русской раскладке: «ПшеРги» → GitHub, «ьфштюзн» → main.py, «ч86» → x86 (T-127)
+TECH_EXT = frozenset("py js ts jsx tsx json md txt env yml yaml toml ini cfg log csv xml html htm css scss sh bat ps1 exe "
+                     "dll so zip gz tar png jpg jpeg gif svg pdf doc docx xlsx com org net ru io dev app ai me info".split())
+TECH_PREFIX = frozenset("x h arm mp ps rtx gtx rx win py utf sha md ipv ddr usb hdmi gpt av vp i gen lga am vga sd "
+                        "ssd hdd pcie wifi ios gta".split())
+TECH_SUFFIX = frozenset("p k hz khz mhz ghz w kw gb mb tb kb fps px ms ns ppi dpi bit x".split())
+# русские единицы, порядковые окончания и сокращения после цифр: «100р», «12ч», «5кг», «2й», «3д»
+RU_UNIT = frozenset("р к м г ч л т с д х ш й я е ю ми го ый ой ий ая ое ые ом ем мб гб кб тб кг км мм см мл "
+                    "мин сек шт руб тыс млн млрд год лет гц вт кв ти".split())
+TECH_SHAPES = (
+    ("version", re.compile(r"^v?\d+(?:\.\d+)+(?:-[a-z]+\d*)?$")),                     # v2.1.3, 127.0.0.1, 1.2.3-beta
+    ("win_path", re.compile(r"^[A-Za-z]:\\")),                                     # C:\Users
+    ("path", re.compile(r"^~?/\.?\w")),                                             # ~/.profile
+)
+# русский сленг в начале строки: «v,? gjpdjybv» → «мб, позвоним» (T-127); переводим только в кириллицу
+SLANG = frozenset("мб хз кст пжлст пж ок спс щас ща норм плз крч оч".split())
 URLISH_RE = re.compile(r"://|^www\.|@.*\.|[\\_]|\w/\w|\.(?:com|org|net|ru|io|py|js|json|md|txt|exe|html)\b", re.I)
 
 
@@ -191,6 +210,21 @@ class Params:
     short_auto_total: float = 3.0  # цепочку по языку сообщения или продолжению фразы — автозаменой при таком
                                    # перевесе; 0 — только подсказкой  # перевод в английский — сумма перевесов больше на столько («ща» в английской фразе)
     max_chunks: int = 8
+    # короткое слово-связка на стыке языков («main b stable» → «main и stable», «f это» → «а это» в начале строки):
+    # слово из стольких букв, перевод — частое слово (zipf не ниже), набранное само не частое слово своего языка
+    short_letters: int = 2
+    short_conv_z: float = 5.5
+    short_own_max: float = 6.0   # «a», «i» в английском — настоящие слова, их не трогаем
+    short_cyr_own: float = 2.0   # кириллица перед цепочкой с такой частотой — слово («ща», «мб»), её не переводим
+    # «main b»: сразу после пробела за коротким словом (now), только когда следом набрано слово той же раскладки
+    # (later), или выключено (off)
+    island_now: str = "now"
+    island_switch: bool = True   # после исправления «b» → «и» переключить раскладку на русскую
+    tech: bool = True            # технические токены в русской раскладке («ПшеРги», «ьфштюзн», «ч86») — T-127
+    tech_margin: float = 4.0     # их перевес (автозамена)
+    tech_own_max: float = 0.5    # набранное по буквенным тройкам не похоже на русское слово (оценка ниже)
+    tech_part_z: float = 2.0     # части «main.py», «GitHub» — английские слова не реже такой частоты
+    slang: bool = True           # сленг в начале строки перед цепочкой («v,? gjpdjybv» → «мб, позвоним»)
 
 
 @dataclass
@@ -203,6 +237,8 @@ class LayoutFix:
     margin: float     # уверенность: сумма перевесов по словам
     auto: bool        # уверенно настолько, что можно исправить без подтверждения
     closed: bool = True  # слово закончено разделителем; False — подсказка посреди слова
+    switch: bool = True  # переключить раскладку окна на язык перевода; False — человек уже пишет в нужной
+                         # («main b stable»: «b» исправлено задним числом, окно остаётся английским)
 
 
 @dataclass
@@ -219,6 +255,7 @@ class _Tok:
     own_z: float = 0.0
     status: str = "right"  # wrong / unsure / right / stop
     never: bool = False    # слово в исключениях: само не исправляется, но ручная клавиша его переводит
+    tech: bool = False     # технический токен (GitHub, main.py, x86), набранный в русской раскладке
 
 
 class LayoutDetector:
@@ -263,12 +300,16 @@ class LayoutDetector:
                 self._cache.clear()
             self._cache[chunk] = t
         return _Tok(start, start + len(chunk), t.to_cyr, t.core, t.conv, t.conv_core, t.letters,
-                    t.margin, t.conv_z, t.own_z, t.status, t.never)
+                    t.margin, t.conv_z, t.own_z, t.status, t.never, t.tech)
 
     def _analyze(self, chunk: str) -> _Tok:
         t = _Tok(0, len(chunk), None, status="stop")
         has_lat = any(ch in self.keys.lat_chars and ch.isalpha() for ch in chunk)
         has_cyr = any("а" <= ch.lower() <= "я" or ch in "Ёё" for ch in chunk)
+        if has_cyr and not has_lat and self.p.tech:
+            tech = self._tech(chunk)
+            if tech is not None:
+                return tech
         if has_lat == has_cyr or any(ch.isdigit() for ch in chunk) or URLISH_RE.search(chunk):
             return t
         to_cyr = has_lat
@@ -281,6 +322,7 @@ class LayoutDetector:
         cased = [ch for ch in core if ch.isalpha() and self.keys.convert(ch, to_cyr).isalpha()]
         if any(ch.isupper() for ch in cased[1:]) and not all(ch.isupper() for ch in cased):
             return t  # iPhone, GitHub: смешанный регистр — имя, а не ошибка
+        caps = len(cased) >= 3 and all(ch.isupper() for ch in cased)
         conv_core = self.keys.convert(core, to_cyr)
         conv = self.keys.convert(chunk, to_cyr)
         conv_word = conv_core.strip(".,;:?!\"'")
@@ -303,7 +345,8 @@ class LayoutDetector:
                     cs >= p.conv_min or letters >= 5 and t.margin >= p.long_margin):
                 # русская опечатка из 3–4 букв легко «переводится» в редкое английское слово
                 short_en = not to_cyr and letters <= p.ru2en_short_letters and not (
-                    conv_z >= p.ru2en_short_z and t.margin >= p.ru2en_short_margin)
+                    conv_z >= p.ru2en_short_z and t.margin >= p.ru2en_short_margin) and not (
+                    p.tech and caps and own_z == 0 and conv_z > 0)  # «ОЫЩТ» → JSON: капсом русских аббревиатур-абракадабр нет
                 t.status = "unsure" if short_en else "wrong"
             elif t.margin <= 0:
                 t.status = "right"
@@ -314,6 +357,94 @@ class LayoutDetector:
         if core.lower() in self.never:
             t.status, t.never = "right", True  # не трогать само; перевод для ручной клавиши посчитан
         return t
+
+    def _tech(self, chunk: str) -> _Tok | None:
+        """«ПшеРги» → GitHub, «ьфштюзн» → main.py, «ч86» → x86, «м2ю1ю3» → v2.1.3: кириллица, которая сама на
+        русское слово не похожа, а в латинице даёт форму кода (CamelCase, имя.расширение, буквы+цифры, версия)
+        из английских слов. Латиницу (настоящие GitHub, iPhone) не трогаем — она здесь не бывает."""
+        p = self.p
+        body = chunk.strip(".,!?:;)»\"'…(«")
+        if not body or not any(ch.isalpha() for ch in body):
+            return None
+        lat = self.keys.convert(body, False)
+        if any("а" <= ch.lower() <= "я" or ch in "Ёё" for ch in lat) or not self._tech_shape(body, lat):
+            return None
+        letters = sum(ch.isalpha() for ch in lat)
+        lead = chunk.index(body)
+        conv = chunk[:lead] + lat + chunk[lead + len(body):]
+        t = _Tok(0, len(chunk), False, core=body, conv=conv, conv_core=lat, letters=letters, margin=p.tech_margin,
+                 conv_z=max(p.auto_conv_known, p.tech_part_z), own_z=0.0, status="wrong", tech=True)
+        if body.lower() in self.never:
+            t.status, t.never = "right", True
+        return t
+
+    def _tech_shape(self, body: str, lat: str) -> str | None:
+        """Вид технического токена («version», «camel», «dotted»…) или None."""
+        p = self.p
+        cyr_words = re.findall(f"[{CYR}]+", body)
+        low = "".join(cyr_words).lower()
+
+        def en_ok(w: str) -> bool:
+            return self.en.zipf(w.lower()) >= p.tech_part_z
+
+        def ru_garbage(w: str) -> bool:
+            w = w.lower()
+            return self.ru.zipf(w) == 0 and self.known(w) == 0 and (len(w) <= 2 or self.word_score(w, True)[0] <= p.tech_own_max)
+
+        for kind, s in TECH_SHAPES:
+            if s.match(lat):
+                return kind
+        if any(ch.isdigit() for ch in lat):
+            m = re.fullmatch(r"([A-Za-z]{1,5})(\d+)([A-Za-z]?)", lat)            # x86, h264, arm64, i7
+            # «м2» (v2) не берём: v и m нет в TECH_PREFIX; одна буква — только строчная и с 2+ цифрами
+            # («ч86», «р264»), а «Ч1», «Р2» — пункты и обозначения в русском тексте
+            if m and m.group(1).lower() in TECH_PREFIX and (len(m.group(1)) > 1 or m.group(1).islower()
+                                                            and len(m.group(2)) >= 2):
+                return "prefix_digits"
+            m = re.fullmatch(r"(\d+)([A-Za-z]{1,3})", lat)                        # 1080p, 60hz, 4K, 500w
+            if m and m.group(2).lower() in TECH_SUFFIX and (cyr_words[-1].lower() not in RU_UNIT
+                                                              or cyr_words[-1].isupper()):
+                return "digits_suffix"
+            m = re.fullmatch(r"([A-Z]{2,6})-\d+", lat)                            # PR-789, JIRA-456
+            if m and ru_garbage(low) and len(low) >= 2:
+                return "ticket"
+            m = re.fullmatch(r"([a-z][\w.-]*):\d{2,5}", lat)                      # localhost:3000
+            return "host_port" if m and all(self.en.zipf(x) > 0 or x in TECH_EXT or x == "localhost"
+                                                for x in m.group(1).split(".")) else None
+        if not ru_garbage(low) and not (len(cyr_words) > 1 and all(ru_garbage(w) for w in cyr_words)):
+            return None
+        m = re.fullmatch(r"(#|--?)([a-z][a-z-]+)", lat)                           # #release, --help
+        if m:
+            return "flag" if m.group(1) != "-" and all(en_ok(x) for x in m.group(2).split("-")) else None
+        if "." in lat:                                                            # main.py, array.map
+            parts = lat.split(".")
+            if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", x) for x in parts):
+                return None
+            if parts[-1].lower() in TECH_EXT and all(self._code_word(x) for x in parts[:-1]):
+                return "file"
+            return "dotted" if all(len(x) >= 3 and self._code_word(x) for x in parts) else None
+        if "_" in lat:                                                            # MAX_SIZE, max_size
+            ok = re.fullmatch(r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+", lat) and self._code_word(lat)
+            return "snake" if ok else None
+        if any(ch.isupper() for ch in lat[1:]) and not lat.isupper() and lat.isalpha() and len(lat) >= 5:
+            # GitHub, iPhone, macOS; не «Улан-Удэ» и не короткие русские сокращения вида «АбВГ»
+            parts = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+", lat)
+            return "camel" if any(len(x) >= 3 for x in parts) and self._code_word(lat) else None
+        return None
+
+    def _code_word(self, w: str) -> bool:
+        """Имя из английских слов: GitHub, addEventListener, MAX_VALUE, main (часть «i», «e» в начале — можно)."""
+        parts = [x for x in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+", w) if not x.isdigit()]
+        if not parts:
+            return False
+        if parts[0] in ("i", "e") and len(parts) > 1:
+            parts = parts[1:]
+        return all(len(x) >= 2 and self.en.zipf(x.lower()) >= self.p.tech_part_z for x in parts)
+
+    def _slang(self, t: _Tok) -> bool:
+        """«v,?» — «мб,», «rcn?» — «кст,»: русский сленг, набранный в латинице (его нет в словаре или он редок)."""
+        # «of» → «ща» тоже: в начале строки перед русским словом «of» — это «ща» (решение Романа 05.12)
+        return self.p.slang and t.to_cyr is True and not t.never and t.conv_core.lower() in SLANG
 
     def _own_score(self, core: str, to_cyr: bool) -> tuple[float, float]:
         """Набранное как слово своего языка. «it.», «bye,» — английское слово с точкой или запятой;
@@ -327,7 +458,7 @@ class LayoutDetector:
         s, z = self.word_score(word, False)
         lead, trail = core[:core.index(word)], core[core.index(word) + len(word):]
         # точка и запятая после английского слова обычны, а «'nj», «[jhjij» — буквы э и х
-        odd = len(lead) + len(trail.rstrip(",."))
+        odd = len(lead) + len(trail.rstrip(",.")) + 2 * (core.count("`") + core.count("~"))  # ` и ~ — это ё
         if lead.startswith("'") and trail.endswith("'"):
             odd -= 2  # 'quoted'
         return s - self.p.strip_penalty * max(0, odd), z
@@ -403,6 +534,140 @@ class LayoutDetector:
         return chain
 
     def _closed(self, text: str, toks: list[_Tok]) -> LayoutFix | None:
+        fix = self._closed_chain(text, toks)
+        if fix is not None:
+            return self._with_short_before(text, toks, self._with_slang_before(text, toks, fix))
+        return self._short_word(text, toks)
+
+    # --- короткие слова на стыке языков -------------------------------------------------------------
+    def _is_short(self, t: _Tok) -> bool:
+        """Короткое «сомнительное» слово, перевод которого — частая связка (и, в, а, на, не; a, i, to)."""
+        p = self.p
+        return (t.to_cyr is not None and not t.never and t.letters <= p.short_letters and t.status == "unsure"
+                and t.conv_z >= p.short_conv_z and t.own_z < p.short_own_max and t.conv_core.isalpha())
+
+    def _lang_words(self, toks: list[_Tok], cyr: bool) -> int:
+        """Сколько верно набранных слов языка cyr (True — русского) среди toks."""
+        return sum(1 for t in toks if t.to_cyr is not None and t.to_cyr != cyr and t.status == "right"
+                   and (t.letters >= 2 or t.own_z >= self.p.short_conv_z))
+
+    def _island_ctx(self, toks: list[_Tok], i: int) -> bool:
+        """Слово toks[i] стоит сразу за верным словом той же раскладки («main b»), а строка до этого слова —
+        на языке перевода («смержил ветки main b»): человек вставил иностранный термин и забыл переключиться."""
+        t = toks[i]
+        if i == 0:
+            return False
+        left = toks[i - 1]
+        if left.core.lower() in LABEL_WORDS:
+            return False  # «type c», «plan b»: буква-обозначение после слова
+        if left.to_cyr != t.to_cyr or left.status == "wrong" or left.letters < 2 or left.margin >= self.p.wrong_margin:
+            return False  # слева иностранный термин: «main», «hotfix», «pytest» (его может и не быть в словаре)
+        tgt = self._lang_words(toks[:i], t.to_cyr)
+        src = self._lang_words(toks[:i], not t.to_cyr)
+        return tgt >= 1 and tgt >= self.p.prior_share * (tgt + src)
+
+    def _short_word(self, text: str, toks: list[_Tok]) -> LayoutFix | None:
+        """Цепочки нет, но перед курсором короткое слово не в той раскладке, которое видно только по соседям."""
+        p, n = self.p, len(toks)
+        if p.short_letters <= 0 or n < 2:
+            return None
+        last, prev = toks[-1], toks[-2]
+        # «main b stable »: «b» между словами той же раскладки, исправить задним числом, раскладку не трогать
+        if (p.island_now != "off" and n >= 3 and self._is_short(prev) and last.to_cyr == prev.to_cyr
+                and last.status == "right" and last.own_z > 0 and self._island_ctx(toks, n - 2)):
+            return self._fix_one(text, prev, switch=False)
+        # «f это »: первое слово строки — короткое в чужой раскладке, дальше человек сам переключился
+        if (n == 2 and (self._is_short(prev) or self._slang(prev)) and last.to_cyr is not None and last.to_cyr != prev.to_cyr
+                and last.status == "right" and last.own_z > 0 and self._line_start(text, prev)):
+            fix = self._fix_one(text, prev, switch=False)
+            if not self._is_short(prev) and prev.own_z >= p.short_own_max:
+                # «of собака»: «of» — и частое английское слово, и «ща»; без контекста не решить — только
+                # подсказка ⇄ (решение Романа 05.12, T-129: потом решать мини-моделью по контексту)
+                fix.auto = False
+            return fix
+        return None
+
+    def _pair_ok(self, chain: list[_Tok], before: list[_Tok]) -> bool:
+        """«level и ефи »: «X и Y» из двух иностранных терминов. После связки (её исправили, окно стало русским)
+        второй термин набран кириллицей; короткое «ефи» само не исправилось бы — переводим по образцу «X и Y»."""
+        p = self.p
+        if p.short_letters <= 0 or len(chain) != 1 or len(before) < 2:
+            return False
+        t, conj, term = chain[0], before[-1], before[-2]
+        return (t.status == "unsure" and t.margin > 0 and t.conv_z >= p.prior_conv_z and not t.never
+                and conj.to_cyr == t.to_cyr and conj.status == "right" and conj.letters <= 3
+                and conj.own_z >= p.short_conv_z
+                and term.to_cyr is not None and term.to_cyr != t.to_cyr and term.status == "right"
+                and term.letters >= 2)
+
+    def _line_start(self, text: str, t: _Tok) -> bool:
+        line_start = max(text.rfind("\n", 0, t.start), text.rfind("\r", 0, t.start)) + 1
+        return not text[line_start:t.start].strip()
+
+    def _fix_one(self, text: str, t: _Tok, switch: bool) -> LayoutFix:
+        orig = text[t.start:]
+        ins = t.conv + text[t.end:]
+        return LayoutFix(erase=len(orig), insert=ins, original=orig, to_cyr=t.to_cyr, words=1, margin=t.margin,
+                         auto=True, closed=True, switch=switch)
+
+    def _with_slang_before(self, text: str, toks: list[_Tok], fix: LayoutFix) -> LayoutFix:
+        """«v,? gjpdjybv » → «мб, позвоним »: перед цепочкой сленг в той же чужой раскладке (в начале строки или
+        сразу за русским словом).
+        Сам он верным английским словом («v», «of») или незнакомым сочетанием цепочку не продолжает."""
+        if not fix.closed or not self.p.slang or not fix.to_cyr:
+            return fix
+        start = len(text) - fix.erase
+        i = next((k for k, t in enumerate(toks) if t.start == start), None)
+        if not i:
+            return fix
+        k = i
+        while k > 0 and self._slang(toks[k - 1]):
+            k -= 1
+        if k == i:
+            return fix
+        first, left = toks[k], toks[k - 1] if k > 0 else None
+        # в начале строки или сразу за русским словом («ну v,? gjpdjybv» — раскладка сбилась после «ну»)
+        if not (self._line_start(text, first) or left is not None and left.to_cyr is False
+                and left.status == "right" and left.own_z > 0 and not left.tech):
+            return fix
+        parts, pos = [], first.start
+        for t in toks[k:i]:
+            parts += [text[pos:t.start], t.conv]
+            pos = t.end
+        return replace(fix, erase=fix.erase + (start - first.start), original=text[first.start:],
+                       insert="".join(parts) + text[pos:start] + fix.insert, words=fix.words + i - k)
+
+    def _with_short_before(self, text: str, toks: list[_Tok], fix: LayoutFix) -> LayoutFix:
+        """«c вщслук » → «с docker »: перед исправленной цепочкой короткое слово другой раскладки в начале строки
+        или сразу за иностранным словом («main b ыефиду») — его раскладка тоже была не та."""
+        if not fix.closed or self.p.short_letters <= 0:
+            return fix
+        start = len(text) - fix.erase
+        i = next((k for k, t in enumerate(toks) if t.start == start), None)
+        if not i:
+            return fix
+        k = i
+        # кириллицу — только не слово своего языка: «ща ghble» — это «ща» и забытая раскладка, а не «of»
+        while k > 0 and toks[k - 1].to_cyr is not None and toks[k - 1].to_cyr != fix.to_cyr \
+                and self._is_short(toks[k - 1]) and (toks[k - 1].to_cyr or toks[k - 1].own_z < self.p.short_cyr_own):
+            k -= 1  # «z d сдщгв» → «я в cloud»: подряд несколько коротких
+        if k == i:
+            return fix
+        first = toks[k]
+        left = toks[k - 1] if k > 0 else None
+        # раскладка была не та и до цепочки: короткие слова стоят в начале строки или сразу за верным словом
+        # той же раскладки («project yt сщву» — забыл одно нажатие: project, не, code)
+        if not (self._line_start(text, first) or left is not None and left.to_cyr == first.to_cyr
+                and left.status == "right" and left.letters >= 2):
+            return fix
+        parts, pos = [], first.start
+        for t in toks[k:i]:
+            parts += [text[pos:t.start], t.conv]
+            pos = t.end
+        return replace(fix, erase=fix.erase + (start - first.start), original=text[first.start:],
+                       insert="".join(parts) + text[pos:start] + fix.insert, words=fix.words + i - k)
+
+    def _closed_chain(self, text: str, toks: list[_Tok]) -> LayoutFix | None:
         p = self.p
         chain = self._chain(toks)
         if not chain:
@@ -410,6 +675,11 @@ class LayoutDetector:
         total = sum(t.margin for t in chain)
         before = toks[: len(toks) - len(chain)]
         if not any(t.status == "wrong" for t in chain):
+            if p.island_now == "now" and self._is_short(toks[-1]) and self._island_ctx(toks, len(toks) - 1):
+                # «смержил main b »: связка сразу за иностранным термином в русской строке
+                return self._fix_one(text, toks[-1], switch=p.island_switch)
+            if self._pair_ok(chain, before):
+                return self._fix(text, chain, total, True, closed=True)
             auto = 0 < p.short_auto_total <= total
             if p.prior_share > 0 and self._prior_ok(chain, before, total):
                 return self._fix(text, chain, total, auto, closed=True)
@@ -422,7 +692,7 @@ class LayoutDetector:
         if total < p.suggest_total:
             return None
         auto = total >= p.auto_total and any(
-            t.letters >= 3 and t.status == "wrong" and t.conv_z >= p.auto_conv_known
+            t.tech and t.status == "wrong" or t.letters >= 3 and t.status == "wrong" and t.conv_z >= p.auto_conv_known
             or t.letters >= p.auto_long_letters and t.status == "wrong" and t.margin >= p.auto_long_margin
             for t in chain)
         return self._fix(text, chain, total, auto, closed=True)
@@ -473,7 +743,7 @@ class LayoutDetector:
     def _open(self, text: str, toks: list[_Tok]) -> LayoutFix | None:
         """Недописанное слово: свой язык так не начинается, а перевод — начало частого слова."""
         t = toks[-1]
-        if (t.to_cyr is None or t.never or t.end != len(text) or t.letters < 3
+        if (t.to_cyr is None or t.never or t.tech or t.end != len(text) or t.letters < 3
                 or not text[t.start:].endswith(t.core)):
             return None
         if text[t.start:t.end] != t.core or t.conv_core != self.keys.convert(t.core, t.to_cyr):

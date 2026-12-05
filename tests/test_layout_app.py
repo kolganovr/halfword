@@ -110,6 +110,11 @@ class LayoutAppTest(unittest.TestCase):
             self.field.text = self.field.text[:-1]
             self.me._handle("bs")
 
+    def undo(self):
+        """Отмена автозамены: первый Backspace стирает пробел, второй — уже по слову."""
+        self.me._handle("layout_undo")
+        self.me._handle("layout_undo")
+
     def run_later(self):
         calls, self.later = self.later, []
         for _ms, fn, a in calls:
@@ -148,9 +153,15 @@ class LayoutAppTest(unittest.TestCase):
 
     def test_backspace_right_after_restores_text_and_layout(self):
         self.type_("ghbdtn ")
-        self.me._handle("layout_undo")
-        self.assertEqual(self.field.text, "ghbdtn ")
-        self.assertEqual(self.me.buf, "ghbdtn ")
+        self.me._handle("layout_undo")      # первый Backspace стирает только пробел: исправление и раскладка остаются
+        self.assertEqual(self.field.text, "привет")
+        self.assertEqual(self.me.buf, "привет")
+        self.assertEqual(self.switched, [(RU, False)])
+        self.assertTrue(self.me.shared.undo_armed)
+        self.assertEqual(len(self.rows("undone")), 0)
+        self.me._handle("layout_undo")      # второй — уже по слову: вернуть написанное и раскладку
+        self.assertEqual(self.field.text, "ghbdtn")
+        self.assertEqual(self.me.buf, "ghbdtn")
         self.assertEqual(self.switched, [(RU, False), (EN, False)])  # прежняя раскладка
         self.assertFalse(self.me.shared.undo_armed)
         self.assertEqual(self.me.layout_floor, self.me._end())
@@ -158,8 +169,35 @@ class LayoutAppTest(unittest.TestCase):
         day = self.me.stats.days[date.today().isoformat()]
         self.assertEqual((day["layout_fixes"], day["layout_saved"]), (0, 0))
         self.me._handle("layout_undo")      # окно отмены закрыто: это обычный Backspace
-        self.assertEqual(self.field.text, "ghbdtn")
-        self.assertEqual(self.me.buf, "ghbdtn")
+        self.assertEqual(self.field.text, "ghbdt")
+        self.assertEqual(self.me.buf, "ghbdt")
+
+    def test_backspace_then_comma_keeps_fix(self):
+        """«ghbdtn » → «привет »: Backspace и запятая — «привет,», раскладка русская, отмены нет."""
+        self.type_("ghbdtn ")
+        self.me._handle("layout_undo")
+        self.type_(",")
+        self.assertEqual(self.field.text, "привет,")
+        self.assertEqual(self.me.buf, "привет,")
+        self.assertEqual(self.switched, [(RU, False)])
+        self.assertFalse(self.me.shared.undo_armed)
+        self.assertIsNone(self.me.undo)
+        self.assertEqual(len(self.rows("undone")), 0)
+
+    def test_short_word_fixed_back_keeps_window_layout(self):
+        """«у меня main b stable »: «b» → «и» задним числом, окно остаётся английским."""
+        self.me.cfg.layout_auto_off = []
+        self.type_("у меня main ")
+        self.switched.clear()
+        self.hkl = EN
+        self.det.p.island_now = "later"
+        try:
+            self.type_("b stable ")
+        finally:
+            self.det.p.island_now = "now"
+        self.assertEqual(self.field.text, "у меня main и stable ")
+        self.assertEqual(self.switched, [])
+        self.assertEqual(self.hkl, EN)
 
     def test_other_event_closes_undo_window(self):
         self.type_("ghbdtn ")
@@ -173,9 +211,11 @@ class LayoutAppTest(unittest.TestCase):
     def test_second_undo_of_same_word_goes_to_never(self):
         self.type_("ghbdtn ")
         self.me._handle("layout_undo")
+        self.me._handle("layout_undo")
         self.assertEqual(self.me.cfg.layout_never, [])
-        self.type_("ghbdtn ")                # то же слово ещё раз, уже после «нижней границы»
+        self.type_(" ghbdtn ")               # то же слово ещё раз, уже после «нижней границы»
         self.assertEqual(self.field.text, "ghbdtn привет ")
+        self.me._handle("layout_undo")
         self.me._handle("layout_undo")
         self.assertEqual(self.me.cfg.layout_never, ["ghbdtn"])
         self.assertIn("ghbdtn", self.det.never)
@@ -183,13 +223,13 @@ class LayoutAppTest(unittest.TestCase):
         self.assertEqual(len(self.rows("never")), 1)
         state = json.loads((Path(self.tmp.name) / "layout_state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["undo"], {})
-        self.type_("ghbdtn ")                # исключение: больше не исправляется
+        self.type_(" ghbdtn ")               # исключение: больше не исправляется
         self.assertEqual(self.field.text, "ghbdtn ghbdtn ghbdtn ")
 
     def test_detector_skips_text_before_floor(self):
         self.type_("ghbdtn ")
-        self.me._handle("layout_undo")
-        self.type_("rfr ")
+        self.undo()
+        self.type_(" rfr ")
         self.assertEqual(self.field.text, "ghbdtn как ")  # отменённое слово в цепочку не вернулось
 
     def test_auto_silent_in_listed_process(self):
@@ -486,8 +526,8 @@ class LayoutAppTest(unittest.TestCase):
     def test_report_has_layout_line(self):
         self.type_("ghbdtn ")
         self.run_later()
-        self.me._handle("layout_undo")
-        self.type_("rfr ")
+        self.undo()
+        self.type_(" rfr ")
         rows = self.me.usage.rows
         text = U.report([dict(r) for r in rows])
         self.assertIn("Раскладка (EN ⇄ RU)", text)
@@ -574,15 +614,15 @@ class LayoutAppTest(unittest.TestCase):
 
     def test_layout_state_keeps_no_text_and_is_capped(self):
         self.type_("ghbdtn ")
-        self.me._handle("layout_undo")
+        self.undo()
         raw = (Path(self.tmp.name) / "layout_state.json").read_text(encoding="utf-8")
         self.assertNotIn("ghbdtn", raw)
         self.assertEqual(list(json.loads(raw)["undo"].values()), [1])
         undo = self.me.layout_state["undo"]
         for i in range(A.LAYOUT_STATE_MAX + 5):
             undo["%016x" % i] = 1
-        self.type_("rfr ")
-        self.me._handle("layout_undo")
+        self.type_(" rfr ")
+        self.undo()
         self.assertEqual(len(self.me.layout_state["undo"]), A.LAYOUT_STATE_MAX)
 
     def test_old_plaintext_layout_state_dropped_on_load(self):

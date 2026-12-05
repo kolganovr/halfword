@@ -322,9 +322,6 @@ class EvaluateStandTest(unittest.TestCase):
         self.assertEqual(st.rec[("en→ru", "5+")], [1, 1, 1])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class MessagePriorTest(unittest.TestCase):
     """Короткое слово среди слов другого языка: переводим, если сообщение на языке перевода."""
@@ -345,7 +342,8 @@ class MessagePriorTest(unittest.TestCase):
     def test_off(self):
         from dataclasses import replace
         from halfword.layout import LayoutDetector, Params
-        det = LayoutDetector(self.det.ru, self.det.en, params=replace(Params(), prior_share=0.0))
+        det = LayoutDetector(self.det.ru, self.det.en, params=replace(Params(), prior_share=0.0,
+                                                                                     island_now="off"))
         self.assertIsNone(det.detect("переходить с language yf "))
 
 
@@ -373,3 +371,145 @@ class LookBackTest(unittest.TestCase):
         self.assertEqual(det.detect("b python b ghbdtn ").insert, "и python и привет ")
         off = LayoutDetector(ru, en, params=replace(Params(), lookback=0))
         self.assertEqual(off.detect("b python b ghbdtn ").insert, "и привет ")
+
+
+class ShortWordAtLanguageEdgeTest(unittest.TestCase):
+    """Короткие связки на стыке языков: «main b stable», «f это» в начале строки, «c вщслук» (T-126)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from halfword.layout import LayoutDetector, Lexicon
+        cls.det = LayoutDetector(Lexicon.load("ru"), Lexicon.load("en"))
+
+    def setUp(self):
+        from dataclasses import replace
+        self.det.p = replace(self.det.p.__class__())
+        self.det._cache.clear()
+
+    def test_conjunction_right_after_english_term(self):
+        f = self.det.detect("смержил ветки main b ")
+        self.assertEqual((f.insert, f.auto, f.switch), ("и ", True, True))
+
+    def test_conjunction_fixed_back_without_switch(self):
+        self.det.p.island_now = "later"
+        self.assertIsNone(self.det.detect("смержил ветки main b "))
+        f = self.det.detect("смержил ветки main b stable ")
+        self.assertEqual((f.insert, f.auto, f.switch), ("и stable ", True, False))
+
+    def test_english_message_untouched(self):
+        for s in ("i need b ", "plan b ", "check main b ", "разъём type c ", "витамин C ", "у меня план b "):
+            self.assertIsNone(self.det.detect(s), s)
+
+    def test_line_start_user_switched_himself(self):
+        f = self.det.detect("f это ")
+        self.assertEqual((f.insert, f.switch), ("а это ", False))
+        self.assertEqual(self.det.detect("ye и ").insert, "ну и ")
+        self.assertIsNone(self.det.detect("a это "))   # «a» — английское слово
+        self.assertIsNone(self.det.detect("ok это "))
+
+    def test_short_word_before_chain_of_other_layout(self):
+        f = self.det.detect("c вщслук ")
+        self.assertEqual((f.insert, f.to_cyr), ("с docker ", False))
+        self.assertEqual(self.det.detect("z d сдщгв ").insert, "я в cloud ")
+
+    def test_russian_slang_before_chain_stays(self):
+        self.assertEqual(self.det.detect("ща ghble? ").insert, "приду, ")  # «ща» не тронуто
+
+    def test_second_term_after_conjunction(self):
+        self.assertEqual(self.det.detect("у нас level и ефи ").insert, "tab ")
+
+    def test_yo_by_backtick(self):
+        self.assertEqual(self.det.detect("до pipeline to` hfyj ").insert, "ещё рано ")
+
+
+class TechTokenTest(unittest.TestCase):
+    """Технические токены, набранные в русской раскладке, и сленг в начале строки (T-127). Фразы выдуманные."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.det = shared()
+
+    def setUp(self):
+        from halfword.layout import Params
+        self.det.p = Params()
+        self.det._cache.clear()
+
+    def fixed(self, typed: str) -> str | None:
+        f = self.det.detect(typed)
+        return f.insert if f is not None and f.auto else None
+
+    def test_camel_case(self):
+        self.assertEqual(self.fixed("залил на ПшеРги "), "GitHub ")
+        self.assertEqual(self.fixed("купил шЗрщту "), "iPhone ")
+        self.assertEqual(self.fixed("вызов фввУмутеДшыеутук "), "addEventListener ")
+
+    def test_file_name_and_dotted(self):
+        self.assertEqual(self.fixed("в ьфштюзн "), "main.py ")
+        self.assertEqual(self.fixed("d ьфштюзн "), "в main.py ")  # «d» в начале строки — тоже не та раскладка
+        self.assertEqual(self.fixed("смотри дщпюече "), "log.txt ")
+        self.assertEqual(self.fixed("метод фккфнюьфз "), "array.map ")
+
+    def test_version_and_ip(self):
+        self.assertEqual(self.fixed("версия м2ю1ю3 "), "v2.1.3 ")
+        self.assertEqual(self.fixed("адрес 127ю0ю0ю1 "), "127.0.0.1 ")
+
+    def test_letters_with_digits(self):
+        self.assertEqual(self.fixed("процессор ч86 "), "x86 ")
+        self.assertEqual(self.fixed("кодек р264 "), "h264 ")
+        self.assertEqual(self.fixed("видео 1080з "), "1080p ")
+        self.assertEqual(self.fixed("тикет ОШКФ-456 "), "JIRA-456 ")
+        self.assertEqual(self.fixed("сервер дщсфдрщыеЖ3000 "), "localhost:3000 ")
+
+    def test_flags_tags_constants_paths(self):
+        self.assertEqual(self.fixed("тег №кудуфыу "), "#release ")
+        self.assertEqual(self.fixed("флаг --рудз "), "--help ")
+        self.assertEqual(self.fixed("константа ЬФЧ_ЫШЯУ "), "MAX_SIZE ")
+        self.assertEqual(self.fixed("файл Ё.юзкщашду "), "~/.profile ")
+
+    def test_caps_gibberish(self):
+        self.assertEqual(self.fixed("апи вернул ОЫЩТ "), "JSON ")
+
+    def test_russian_and_latin_untouched(self):
+        for s in ("залил на GitHub ", "купил iPhone ", "налей 4л ", "стоит 100р ", "ждал 12ч ", "квартира 40 м2 ",
+                  "зайди в ВКонтакте ", "летим в Улан-Удэ ", "самолёт ТУ-154 ", "открыл ИП-1 ", "у нас ООО ",
+                  "пункт Ч1 ", "см. Р2 "):
+            self.assertIsNone(self.fixed(s), s)
+
+    def test_slang_before_chain(self):
+        self.assertEqual(self.fixed("v,? gjpdjybv "), "мб, позвоним ")
+        self.assertEqual(self.fixed("rcn? pf,sk "), "кст, забыл ")
+        self.assertEqual(self.fixed("jr? z cjukfcty "), "ок, я согласен ")
+
+    def test_slang_after_russian_word(self):
+        self.assertEqual(self.fixed("ну v,? gjpdjybv "), "мб, позвоним ")  # раскладка сбилась после «ну»
+
+    def test_slang_not_after_english_word(self):
+        self.assertEqual(self.fixed("call v,? gjpdjybv "), "позвоним ")  # слева английское: «v,» не трогаем
+
+    def test_of_is_shcha_before_russian(self):
+        self.assertEqual(self.fixed("of ghble? "), "ща приду, ")
+        f = self.det.detect("of собака ")  # неоднозначно (английское «of» или «ща»): подсказка, не автозамена
+        self.assertEqual((f.insert, f.auto), ("ща собака ", False))
+        self.assertIsNone(self.fixed("of course "))
+        self.assertIsNone(self.fixed("the slang of собака "))  # не в начале строки и не после русского слова
+
+
+class TypingScenariosTest(unittest.TestCase):
+    """Стенд набора (halfword.evaluate_typing): живая раскладка окна, Alt+Shift и автозамена. Пороги — от замера
+    2026-12-05 (сценарии 97%, смешанный набор 90%, чистые не портятся); упало — смотреть --show fail."""
+
+    def test_scenarios(self):
+        from halfword import evaluate_typing as E
+        from halfword.layout import LayoutDetector, Lexicon
+        det = LayoutDetector(Lexicon.load("ru"), Lexicon.load("en"))
+        r = E.run(E.load_scenarios(), det)
+        self.assertEqual(r["clean_spoiled"], 0)
+        self.assertGreaterEqual(r["errors_fixed"], 0.95)
+        from halfword.mixed_text import mixed_messages
+        r = E.run(E.make_generated(mixed_messages(1), 1), det)
+        self.assertEqual(r["clean_spoiled"], 0)
+        self.assertGreaterEqual(r["errors_fixed"], 0.88)
+
+
+if __name__ == "__main__":
+    unittest.main()

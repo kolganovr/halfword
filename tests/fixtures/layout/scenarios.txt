@@ -1,0 +1,111 @@
+# Сценарии набора для стенда halfword.evaluate_typing. Только выдуманные фразы.
+# Формат: категория | раскладка окна в начале (ru/en) | текст как задуман, с метками перед словом:
+#   ~слово  забыл нажать переключение перед этим словом (думает, что переключил)
+#   ^слово  не стал переключаться ради короткого слова: набрал в раскладке соседних слов
+#   !слово  заметил ошибку сам и переключил раскладку перед этим словом
+# Без меток и со стартом в нужной раскладке — чистый набор: любое исправление ложное.
+# Последнее слово уходит с Enter: автозамены на нём нет, поэтому ошибка в сценарии не в последнем слове.
+
+# начало строки: раскладка осталась от прошлого сообщения
+start | en | а вот это тоже работает
+start | en | а это тоже надо проверить
+start | en | и так сойдёт наверное
+start | en | я не знаю что сказать
+start | en | в общем всё хорошо
+start | en | с утра было норм
+start | en | у меня тоже так
+start | en | к вечеру сделаю
+start | en | о чём ты говоришь
+start | en | не знаю пока что
+start | en | да можешь не ждать
+start | en | ну и ладно тогда
+start | en | но это потом
+start | en | на работе завал опять
+start | en | по факту всё готово
+start | en | а main ветку обновил
+start | en | А вот и я пришёл
+start | ru | i think it works now
+start | ru | a lot of work today
+start | ru | it is fine for me
+start | ru | so what do you think
+start | ru | do it now please
+start | ru | I am not sure about it
+
+# заметил сам после первого слова и переключил
+start_noticed | en | а !это тоже
+start_noticed | en | и !так сойдёт
+start_noticed | en | я !не знаю
+start_noticed | en | в !общем норм
+start_noticed | en | с !утра норм
+start_noticed | en | а !вот и всё
+start_noticed | en | ну !и ладно
+start_noticed | ru | i !think so
+start_noticed | ru | a !lot of work
+
+# остров: короткое русское слово между английскими терминами
+island | ru | смержил ветки main ^и stable вчера
+island | ru | надо смержить main ^и stable сегодня
+island | ru | ну и ладно, main ^и dev потом
+island | ru | сравни python ^и rust по скорости
+island | ru | сделай commit ^и push сразу
+island | ru | переходим с python ^на rust наконец
+island | ru | это bug ^или feature вообще
+island | ru | у нас frontend ^и backend отдельно
+island | ru | залей docker ^в cloud сегодня
+island | ru | между dev ^и main разница
+island | ru | открой README ^и CHANGELOG там
+island | ru | запусти pytest ^и mypy потом
+island | ru | пиши tests ^а не docs пока
+island | ru | ветка main ^с hotfix готова
+island | ru | у меня main ^и stable расходятся
+
+# забыл переключиться обратно после английского слова
+after | ru | проверь main ~и потом скажи
+after | ru | обнови python ~до последней версии
+after | ru | открой docker ~и посмотри логи
+after | ru | глянь README ~там всё написано
+after | ru | запусти tests ~а потом напиши мне
+after | ru | я в cloud ~уже залил
+after | ru | сделал commit ~но не запушил ещё
+after | ru | поставь linux ~на старый ноут
+after | en | открой ~main ~и посмотри что там
+after | ru | i need ~помощь чтобы закончить
+
+# цепочка не в той раскладке посреди сообщения
+chain | ru | привет ~как дела у тебя
+chain | ru | слушай ~я тут подумал что надо
+chain | ru | ок ~а что если попробовать
+chain | en | hello ~как дела там
+chain | en | ok so ~я не понял ничего
+chain | ru | ладно ~it is fine for me
+
+# пунктуация вокруг
+punct | en | а вот, это тоже работает
+punct | en | ну да, конечно сделаю
+punct | en | привет! как дела у тебя
+punct | en | что? не понял тебя
+punct | ru | смержил main ^и stable, всё ок
+punct | ru | (main ^и stable) готовы
+punct | en | "привет" сказал он мне
+
+# чистый набор: ничего не трогать
+clean | ru | план b на завтра готов
+clean | ru | витамин C и D пью
+clean | ru | разъём type c у ноута
+clean | ru | пункт a и пункт b
+clean | ru | выпусти v2 и v3 потом
+clean | en | plan b is ready now
+clean | en | i think a cat is here
+clean | en | vitamin c and d daily
+clean | en | type c cable is fine
+clean | ru | я в main уже залил
+clean | ru | а в python так нельзя
+clean | ru | у нас main и stable расходятся
+clean | ru | открой README и посмотри
+clean | ru | i need помощь чтобы закончить
+clean | en | so i think it is ok
+clean | ru | см. README и FAQ там
+clean | ru | через VPN и proxy работает
+clean | ru | версии v1 и v2 сравни
+clean | ru | ок i got it now
+clean | en | x и y это координаты

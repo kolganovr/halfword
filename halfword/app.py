@@ -15,6 +15,7 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
+from dataclasses import replace as dc_replace
 
 from . import config as C
 from . import lm, rerank
@@ -499,7 +500,10 @@ class App:
         row = self.usage.layout_done("accepted", info, self.exe)
         self.usage.reset("layout")
         self.stats.layout_fixed(fix.erase, len(fix.insert))
-        self._switch(fix.to_cyr, row)
+        if getattr(fix, "switch", True):
+            self._switch(fix.to_cyr, row)  # «main b stable»: «b» исправлено задним числом, окно уже в нужной
+        elif row is not None:
+            row["switch_ok"] = True
         self.buf = self.buf[:max(0, len(self.buf) - fix.erase)]
         self._append(fix.insert)
         self.sync_due = self.pending_reload = False  # поле ещё обрабатывает замену: сверять с ним рано
@@ -536,13 +540,29 @@ class App:
         log.debug("автозамена раскладки (%s слов)", fix.words)
 
     def _layout_undo(self) -> bool:
-        """Backspace, который хук проглотил после автозамены: вернуть написанное и прежнюю раскладку."""
+        """Backspace, который хук проглотил после автозамены.
+
+        Первый стирает только пробел или знак после исправленного слова (поставить запятую вместо пробела —
+        не повод отменять исправление), раскладка остаётся новой и отмена взведена дальше. Следующий Backspace,
+        уже по самому слову, возвращает написанное и прежнюю раскладку.
+        """
         u, self.undo = self.undo, None
         self.shared.undo_armed = False
         if u is None or u["end"] != self._end():
             send_key(VK_BACK, extra=MAGIC)  # отменять уже нечего — это был обычный Backspace
             return self._handle("bs")
         fix = u["fix"]
+        if not u.get("soft") and fix.insert and not fix.insert[-1].isalnum() and len(fix.insert) > 1:
+            send_key(VK_BACK, extra=MAGIC)
+            self._handle("bs")  # закрывает окно отмены — взводим снова, уже без разделителя
+            cut = 1 if fix.original and not fix.original[-1].isalnum() else 0
+            self.undo = {**u, "fix": dc_replace(fix, insert=fix.insert[:-1], erase=fix.erase - cut,
+                                                original=fix.original[:len(fix.original) - cut]),
+                         "full": fix, "end": self._end(), "soft": True}
+            self.shared.undo_armed = True
+            return True
+        fix = u["fix"]
+        full = u.get("full", fix)  # исправление целиком, с разделителем: для журнала, статистики и исключений
         self._hide()
         self._switch_hkl(u["prev"])  # до вставки: придержанные нажатия повторятся уже в прежней раскладке
         self.buf = self.buf[:max(0, len(self.buf) - len(fix.insert))]
@@ -550,10 +570,10 @@ class App:
         self.layout_floor = self._end()  # отменённое детектор больше не трогает
         self.sync_due = False
         self._insert(fix.original, erase=len(fix.insert))
-        info = layout_info(fix.original, fix.to_cyr, fix.words, self._layout_mode(), "auto")
+        info = layout_info(full.original, full.to_cyr, full.words, self._layout_mode(), "auto")
         self.usage.layout_done("undone", info, self.exe)
-        self.stats.layout_fixed(fix.erase, len(fix.insert), undo=True)
-        self._count_reject(fix, info)
+        self.stats.layout_fixed(full.erase, len(full.insert), undo=True)
+        self._count_reject(full, info)
         return True
 
     def _never_words(self, original: str) -> list[str]:
@@ -937,7 +957,8 @@ class App:
             self.usage.reset("layout")
             self.stats.layout_fixed(s.replace, len(text))
             # до вставки, как в _apply_layout: нажатия во время вставки хук переведёт уже в новой раскладке
-            self._switch(cyr, row)
+            if s.fix is None or getattr(s.fix, "switch", True):
+                self._switch(cyr, row)
         held_ctrl = self.hook.release_ctrl() if word else []  # Ctrl+→: с зажатым Ctrl часть программ не вставляет символы
         try:
             self._insert(text, erase=s.replace)
