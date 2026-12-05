@@ -259,6 +259,7 @@ class AppTrayTest(unittest.TestCase):
         me.trainer = SimpleNamespace(state={"running": False, "stage": "", "label": "", "pct": 0, "pending": False},
                                      last_run_ts=time.time)
         me.buf, me.buf_off, me.history, me.anchor = "", 0, {}, None
+        me.shown_end = {}
         me.overlay = SimpleNamespace(hide=lambda: None)
         me.suggestion = None
         me.pause_until = 0.0

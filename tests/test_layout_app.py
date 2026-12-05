@@ -373,6 +373,29 @@ class LayoutAppTest(unittest.TestCase):
         self.me._handle("accept")
         self.assertEqual(self.field.text, "привет ")
 
+    def test_tab_on_stale_inword_fix_takes_whole_word(self):
+        """T-130: плашка показала исправление «рфтв» → «hand», а Tab нажат уже после «ща»: не стирать 4 буквы из 6
+        («рфhand»), а исправить слово, которое сейчас в поле."""
+        self.me = self.make("suggest")
+        self.type_("можно комит и делай рфтв")
+        s = self.show()
+        self.assertEqual((s.level, s.replace), ("layout", 4))
+        sid = self.me.shown_id
+        self.type_("ща")                     # плашка не успела смениться
+        self.me._accept(sid=sid)
+        self.assertEqual(self.field.text, "можно комит и делай handoff ")
+        self.assertEqual(self.me.buf, "можно комит и делай handoff ")
+
+    def test_tab_on_stale_fix_without_new_fix_erases_nothing(self):
+        self.me = self.make("suggest")
+        self.type_("ghbdt")
+        self.show()
+        sid = self.me.shown_id
+        self.type_(" 123")
+        before = self.field.text
+        self.me._accept(sid=sid)
+        self.assertEqual(self.field.text, before)
+
     def test_inword_chars_do_not_split_journal_row(self):
         self.me = self.make("suggest")
         for ch in "ghbdtn":

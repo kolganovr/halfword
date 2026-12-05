@@ -212,6 +212,7 @@ class App:
         self.buf_off = 0      # абсолютная позиция начала buf (буфер — скользящее окно BUF_MAX)
         self.history: dict[int, Suggestion] = {}  # показанные подсказки по id: Tab вставляет ту, что была на плашке
         self.shown_id = 0
+        self.shown_end: dict[int, int] = {}  # id подсказки → конец буфера при показе: замена с плашки по устаревшему тексту
         self.hold = None  # (буфер, смещение, вставка) показанной подсказки n-грамм: держим, пока печатают ровно её (T-116)
         self.pending_reload = False  # перечитать текст поля перед курсором (после клика, стрелок, смены окна)
         self.sync_due = False        # после нажатия сверить буфер с полем: раскладка, автозамена
@@ -940,7 +941,9 @@ class App:
             send_key(vk, extended=vk == VK_RIGHT)
             return
         if s.replace:
-            s = self._check_replace(s)
+            if self.shown_end.get(self.shown_id if sid is None else sid, self._end()) != self._end():
+                s = self._fresh_replace(s)
+            s = self._check_replace(s) if s is not None else None
             if s is None:
                 self.overlay.hide()
                 self.suggestion = None
@@ -983,6 +986,17 @@ class App:
                             new=not self.partial, word=word)
         self.partial = word and not last
         log.debug("принято (%s%s)", s.level, ", слово" if word else "")
+
+    def _fresh_replace(self, s):
+        """Замена показана для более короткого текста: после неё допечатаны буквы, а плашка не успела смениться.
+
+        Стереть s.replace символов теперь значит стереть не то: «рфтв» → «hand» по Tab после «ща» дало «рфhand» (T-130).
+        Раскладку пересчитываем по тексту сейчас, остальные замены (сниппет, опечатка) не применяем.
+        """
+        if s.level != "layout" or self.layout is None:
+            return None
+        text = self._layout_text()
+        return self.predictor._layout_fix(text) if text else None
 
     def _check_replace(self, s):
         """Перед тем как стереть s.replace символов, сверить их с концом поля.
@@ -1292,6 +1306,8 @@ class App:
             self.shown_id += 1
             self.history[self.shown_id] = s
             self.history.pop(self.shown_id - 8, None)
+            self.shown_end[self.shown_id] = self._end()
+            self.shown_end.pop(self.shown_id - 8, None)
         self.shared.shown_id = self.shown_id
         self.suggestion = s
         self.hold = None if s.replace or s.level in self.HOLD_SKIP else (self.buf, self.buf_off, s)

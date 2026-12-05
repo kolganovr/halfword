@@ -31,7 +31,7 @@ def make_app(d: Path):
                               restore_ctrl=lambda held: None)
     me.key_hint = "Tab"
     me.buf, me.buf_off, me.fg, me.exe = "", 0, None, ""
-    me.history, me.shown_id = {}, 0
+    me.history, me.shown_id, me.shown_end = {}, 0, {}
     me.pending_reload = me.sync_due = False
     me.sync_ok, me.sync_miss = True, 0
     me.blocked = me.password = me.dismissed = me.partial = False
