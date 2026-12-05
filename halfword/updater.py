@@ -48,6 +48,14 @@ PUB_FILE = (f"https://github.com/kolganovr/halfword/releases/download/{PUB_TAG}/
             "1c6e88853bda30361f3bce1c7433a0a6130fc6dcb9c560ff93699f729f1f630c", 25_085_988)
 
 
+# языковая модель (T-122): модуль на Rust и веса сети; файлы — те, что ищет lm.load (%USERPROFILE%/.halfword)
+LM_TAG = "lm-1"
+LM_FILES = (
+    (f"https://github.com/kolganovr/halfword/releases/download/{LM_TAG}/hwlm.dll", "505095e1d1c5bdf149d5014b875c53c20bbb9282330b9104a6ac50f7807a25bc", 273_408, "hwlm.dll"),
+    (f"https://github.com/kolganovr/halfword/releases/download/{LM_TAG}/lm_s.hwl", "094a9ba658888eb402539e52942c72ad392118bc7590a091d89a87345db7bf73", 14_404_747, "lm_s.hwl"),
+)
+
+
 class UpdateError(Exception):
     pass
 
@@ -322,6 +330,51 @@ class Updater:
             return dest
         except (IOError, OSError) as e:
             self.state["pub_failed_at"] = time.time()
+            raise UpdateError(str(e))
+        finally:
+            self.busy = ""
+            self.save()
+
+    # --- языковая модель (T-122) ---
+    def need_lm(self) -> bool:
+        from . import lm as L
+        cfg = self.cfg_get()
+        missing = any(not (L.HOME / name).exists() or (L.HOME / name).stat().st_size != size
+                      for _, _, size, name in LM_FILES)
+        return bool(getattr(cfg, "update_pub", True)) and bool(getattr(cfg, "lm", True)) and missing \
+            and not self.state.get("lm_failed_at", 0) > time.time() - 86400
+
+    def fetch_lm(self, home: Path | None = None) -> Path:
+        """Скачать hwlm.dll и lm_s.hwl (sha256 сверяется), как общую модель."""
+        from . import lm as L
+        from . import setup_llm as S
+        home = Path(home or L.HOME)
+        with self.lock:
+            if self.busy:
+                raise UpdateError("уже идёт: " + self.busy)
+            self.busy = "lm"
+        try:
+            for url, sha, size, name in LM_FILES:
+                dest = home / name
+                if dest.exists() and dest.stat().st_size == size and S._sha256(dest) == sha:
+                    continue
+                try:
+                    S._download(url, sha, size, dest, "языковая модель", None)
+                except IOError as e:
+                    if "повреждён" in str(e) or not shutil.which("curl.exe"):
+                        raise
+                    part = dest.with_name(dest.name + ".part")
+                    r = subprocess.run(["curl.exe", "-sSfL", "-C", "-", "-o", str(part), url], capture_output=True,
+                                       text=True, encoding="utf-8", errors="replace", timeout=1800,
+                                       creationflags=NO_WINDOW)
+                    if r.returncode or not part.exists() or part.stat().st_size != size or S._sha256(part) != sha:
+                        part.unlink(missing_ok=True)
+                        raise IOError("языковая модель не скачалась: " + (r.stderr.strip() or "файл повреждён"))
+                    part.replace(dest)
+            self.state.pop("lm_failed_at", None)
+            return home
+        except (IOError, OSError) as e:
+            self.state["lm_failed_at"] = time.time()
             raise UpdateError(str(e))
         finally:
             self.busy = ""

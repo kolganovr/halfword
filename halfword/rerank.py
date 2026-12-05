@@ -7,6 +7,9 @@
 Модель — градиентный бустинг (150 деревьев по 15 листьев), обучен на стенде (tools/rerank_research, LightGBM только
 для обучения) и сохранён в rerank_trees.py как обычный код на Python: numpy и lightgbm программе не нужны.
 Признаки — только числа (вероятности, места, счётчики), слов в модели нет.
+
+С языковой моделью (T-122, lm.py: модуль на Rust и веса сети) к 30 признакам добавляются 4 от сети, а варианты
+оценивают другие деревья (rerank_trees_lm.py), их тоже считает модуль. Нет модуля — всё как раньше.
 """
 from __future__ import annotations
 
@@ -120,4 +123,8 @@ def features(p, text: str, c2: str, c1: str, pre: str, ss: bool, s) -> tuple[lis
         if n:
             x[28] = log1p(n)
             x[29] = 1.0 / (2 + ht - hl[w])
+    lm = getattr(p, "lm", None)
+    if lm is not None:  # T-122: 4 признака языковой модели (lm.py), столбцы 30-33
+        for x, a in zip(X, lm.cols(text, pre, ss, words)):
+            x.extend(a)
     return words, X

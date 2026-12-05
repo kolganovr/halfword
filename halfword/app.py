@@ -17,7 +17,7 @@ import tkinter as tk
 import webbrowser
 
 from . import config as C
-from . import rerank
+from . import lm, rerank
 from . import panel
 from . import updater as U
 from . import version
@@ -273,6 +273,7 @@ class App:
         p.next_min_tri = cfg.next_min_tri
         p.doc_weight = DOC_WEIGHT if cfg.doc_cache else 0.0
         p.rerank = rerank.load_score() if getattr(cfg, "rerank", True) else None  # T-086, D-060
+        p.lm = lm.load() if p.rerank is not None and getattr(cfg, "lm", True) else None  # T-122
         p.layout_fix = self._layout_mode() != "off"
         if self.layout:
             self.layout.never = {w.lower() for w in cfg.layout_never}
@@ -1638,6 +1639,8 @@ class App:
             return
         if up.need_pub():
             self._bg(up.fetch_pub, self._on_pub_ready, lambda e: log.warning("общая модель: %s", e))
+        elif up.need_lm():
+            self._bg(up.fetch_lm, self._on_lm_ready, lambda e: log.warning("языковая модель: %s", e))
 
     def _update_check_now(self) -> bool:
         if self.updater.busy:
@@ -1675,6 +1678,12 @@ class App:
             self._notify("Halfword обновлён: перезапустите его (трей → «Выход», затем ярлык)")
             return
         self.root.quit()
+
+    def _on_lm_ready(self, home):
+        """Языковая модель скачана (T-122): подключить без перезапуска."""
+        log.info("языковая модель скачана: %s", home)
+        lm._loaded.clear()
+        self._apply_predictor_cfg()
 
     def _on_pub_ready(self, path):
         """Общая модель скачана: один раз включить (дальше выключатель в трее и панели — за пользователем)."""

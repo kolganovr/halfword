@@ -129,6 +129,7 @@ class Config:
     morph_bonus: float = 0.0        # T-083: согласование формы слова с левым контекстом (pymorphy3); 0 — выключено
     doc_cache: bool = False         # слова и пары из текущего поля с повышенным весом (+0.1 п.п.)
     rerank: bool = True             # T-086, D-060: решающая модель выбирает из вариантов n-грамм, общей модели и словаря
+    lm: bool = True                 # T-122: признаки языковой модели в решающей модели (hwlm.dll и lm_s.hwl в .halfword)
     # T-091: общая модель на открытых текстах (Tatoeba и др.) подсказывает, когда своя молчит; файл — pub_model_path
     pub_fallback: bool = False
     pub_model: str = ""             # путь к .pkl общей модели; пусто — %USERPROFILE%\.halfword\pub_model.pkl

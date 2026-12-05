@@ -397,6 +397,7 @@ class Predictor:
         # T-086, D-060: решающая модель поверх вариантов своих n-грамм, общей модели и словаря;
         # rerank — функция оценки (rerank.load_score), None — выключено
         self.rerank = None
+        self.lm = None          # T-122: языковая модель с деревьями (lm.load); есть — оценивает варианты она
         self.rr_t_rep = 0.4     # заменить показанное слово, если другое вероятнее от стольких
         self.rr_margin = 0.05   # ... и на столько выше показанного
         self.rr_t_new = 0.4     # показать, когда обычная логика молчит
@@ -781,8 +782,11 @@ class Predictor:
         words, X = RR.features(self, text, c2, c1, prefix, sent_start, s)
         if not words:
             return s
-        score = self.rerank
-        sc = [score(x) for x in X]
+        if self.lm is not None:
+            sc = self.lm.score(X)
+        else:
+            score = self.rerank
+            sc = [score(x) for x in X]
         j = max(range(len(sc)), key=sc.__getitem__)
         pj = 1.0 / (1.0 + math.exp(-sc[j]))
         if s is not None:
