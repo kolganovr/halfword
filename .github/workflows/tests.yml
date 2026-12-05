@@ -1,0 +1,30 @@
+name: tests
+
+on:
+  push:
+    branches: [main, stable]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Build Rust module (native/hwlm)
+        working-directory: native/hwlm
+        run: cargo build --release
+      - name: Tests
+        env:
+          HALFWORD_DATA: ${{ runner.temp }}\halfword-data
+          PYTHONUTF8: "1"
+        run: python -X utf8 -m unittest discover tests -v
