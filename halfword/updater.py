@@ -49,10 +49,10 @@ PUB_FILE = (f"https://github.com/kolganovr/halfword/releases/download/{PUB_TAG}/
 
 
 # языковая модель (T-122): модуль на Rust и веса сети; файлы — те, что ищет lm.load (%USERPROFILE%/.halfword)
-LM_TAG = "lm-1"
+LM_TAG = "lm-2"  # lm-2: сеть tiny вместо small (D-063), деревья rerank_trees_lm.py под неё
 LM_FILES = (
     (f"https://github.com/kolganovr/halfword/releases/download/{LM_TAG}/hwlm.dll", "505095e1d1c5bdf149d5014b875c53c20bbb9282330b9104a6ac50f7807a25bc", 273_408, "hwlm.dll"),
-    (f"https://github.com/kolganovr/halfword/releases/download/{LM_TAG}/lm_s.hwl", "094a9ba658888eb402539e52942c72ad392118bc7590a091d89a87345db7bf73", 14_404_747, "lm_s.hwl"),
+    (f"https://github.com/kolganovr/halfword/releases/download/{LM_TAG}/lm_t.hwl", "4778e3967bfe6920aa420d3a926a9eb18eaabe90f9cd6653ffd5c5f13575cb84", 7_511_563, "lm_t.hwl"),
 )
 
 
@@ -345,7 +345,7 @@ class Updater:
             and not self.state.get("lm_failed_at", 0) > time.time() - 86400
 
     def fetch_lm(self, home: Path | None = None) -> Path:
-        """Скачать hwlm.dll и lm_s.hwl (sha256 сверяется), как общую модель."""
+        """Скачать hwlm.dll и веса сети (sha256 сверяется), как общую модель; старые веса small (lm_s.hwl) удалить."""
         from . import lm as L
         from . import setup_llm as S
         home = Path(home or L.HOME)
@@ -371,6 +371,7 @@ class Updater:
                         part.unlink(missing_ok=True)
                         raise IOError("языковая модель не скачалась: " + (r.stderr.strip() or "файл повреждён"))
                     part.replace(dest)
+            (home / "lm_s.hwl").unlink(missing_ok=True)  # lm-1: веса small, с lm-2 не нужны
             self.state.pop("lm_failed_at", None)
             return home
         except (IOError, OSError) as e:

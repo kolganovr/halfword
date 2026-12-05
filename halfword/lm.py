@@ -19,7 +19,7 @@ log = logging.getLogger("halfword.lm")
 
 HOME = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".halfword"
 DLL = HOME / "hwlm.dll"
-WEIGHTS = HOME / "lm_s.hwl"
+WEIGHTS = HOME / "lm_t.hwl"  # tiny (D-063): экономия как у small (lm_s.hwl, lm-1), весов вдвое меньше
 
 # как model.WORD_RE / SENT_SPLIT_RE (проверяет tests/test_lm.py); импорт из model здесь дал бы цикл
 WORD_CH = r"0-9A-Za-zÀ-ÿА-Яа-яЁё"
