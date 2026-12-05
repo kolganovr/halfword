@@ -1006,8 +1006,12 @@ class App:
         буфером — берём поле и заново спрашиваем детектор; не нашёл исправления — None, ничего не стираем.
         """
         gone = self.buf[-s.replace:].rstrip(" ")
-        field = self.caret.text_before_caret(max(SYNC_CHARS, s.replace + SYNC_LAG + 1))
+        field = self.caret.text_before_caret(max(SYNC_CHARS, s.replace + self._sync_lag() + 1))
         if not field or not gone or field.rstrip(" ").endswith(gone):
+            return s
+        if field_agrees(self.buf, field, self._sync_lag()):
+            # поле отстаёт (терминал не дорисовал последние буквы): это не расхождение, буфер вернее. Пересчёт по полю
+            # «…рфтв» вместо «…рфтвща» дал «hand» со стиранием 4 букв из 6 — «рфhand» (T-130)
             return s
         if DEBUG:
             log.debug("  замена: буфер %r, поле %r", self.buf[-24:], field[-24:])

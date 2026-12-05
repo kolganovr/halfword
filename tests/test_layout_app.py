@@ -386,6 +386,20 @@ class LayoutAppTest(unittest.TestCase):
         self.assertEqual(self.field.text, "можно комит и делай handoff ")
         self.assertEqual(self.me.buf, "можно комит и делай handoff ")
 
+    def test_tab_in_terminal_with_lagging_field_erases_whole_word(self):
+        """T-130: на плашке «handoff» (стереть 6), а терминал ещё не дорисовал «ща»: поле «…рфтв». Отставание поля —
+        не расхождение: стираем по буферу, а не пересчитываем по полю («рфтв» → «hand», стереть 4 → «рфhand»)."""
+        self.exe_name = "windowsterminal.exe"
+        self.me = self.make("suggest")
+        self.type_("можно комит и делай рфтвща")
+        s = self.show()
+        self.assertEqual((s.insert, s.replace), ("handoff", 6))
+        lag = [2]
+        self.me.caret = SimpleNamespace(is_password=lambda h: False,
+                                        text_before_caret=lambda n: (self.field.text[:len(self.field.text) - lag[0]])[-n:])
+        self.me._accept(sid=self.me.shown_id)
+        self.assertEqual(self.field.text, "можно комит и делай handoff ")
+
     def test_tab_on_stale_fix_without_new_fix_erases_nothing(self):
         self.me = self.make("suggest")
         self.type_("ghbdt")
