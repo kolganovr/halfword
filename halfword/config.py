@@ -13,7 +13,7 @@ CONFIG_FILE = DATA_DIR / "config.json"
 STATS_FILE = DATA_DIR / "stats.json"
 USAGE_FILE = DATA_DIR / "usage.jsonl"  # журнал подсказок без текста
 LAYOUT_STATE_FILE = DATA_DIR / "layout_state.json"  # сколько раз отменяли исправление раскладки для слова
-PREDICTOR_KEYS = ("min_conf_word", "min_conf_next", "min_support", "short_penalty")
+PREDICTOR_KEYS = ("min_conf_word", "min_conf_next", "min_support", "short_penalty", "max_extra_words", "min_conf_extra")
 
 
 TEXTS_DIR = DATA_DIR / "texts"          # сюда можно просто положить свои .txt и .md
@@ -88,6 +88,8 @@ class Config:
     font: str = "Segoe UI"
     # пороги предсказателя (подобраны симуляцией, см. halfword/evaluate.py)
     min_conf_word: float = 0.41     # уверенность, чтобы дописать слово (0.35 → 0.41 вместе с short_penalty, стенд)
+    max_extra_words: int = 0        # продлить подсказку следующими словами (D-040 выкл. по потолку; D-062: вживую плюс, живой опыт 05.12)
+    min_conf_extra: float = 0.6     # уверенность каждого слова продления
     min_conf_next: float = 0.50     # уверенность, чтобы предложить слово до начала набора (0.30 → 0.40 → 0.50, T-115)
     min_support: int = 2            # сколько раз пара/тройка слов должна встретиться
     short_penalty: float = 0.02     # +к порогу за каждый символ префикса короче 4 (было 0.07)

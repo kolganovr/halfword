@@ -8,6 +8,7 @@ import re
 import sys
 import time
 
+from . import accept as A
 from . import config as C
 from . import morph
 from . import noise as N
@@ -33,6 +34,8 @@ def simulate(pred: Predictor, text: str, learn: bool = True, rows: list | None =
     if noise > 0:
         return simulate_noisy(pred, text, noise, noise_seed, learn, rows, times)
     shown = accepted = wrong = saved = wrong_form = 0
+    live = 0.0   # ожидаемая экономия с живой принимаемостью (accept.py): потолок saved умножается на долю принятых
+    mi = getattr(pred, "min_insert", 3)
     last_wrong = None
     buf = ""
     i = 0
@@ -62,6 +65,7 @@ def simulate(pred: Predictor, text: str, learn: bool = True, rows: list | None =
                 shown += 1
                 add = s.insert + (" " if s.whole_word and tail == " " else "")
                 saved += len(add) - 1  # минус нажатие Tab
+                live += A.prob(len(s.insert), mi) * (len(add) - 1)
                 for ch in add:
                     if ch in SEP and learn:
                         pred.learn_from(buf)
@@ -86,7 +90,7 @@ def simulate(pred: Predictor, text: str, learn: bool = True, rows: list | None =
             buf = (buf + ch)[-400:]
         i += 1
     return {"chars": n, "shown": shown, "accepted": accepted, "wrong": wrong, "saved": saved,
-            "wrong_form": wrong_form}
+            "wrong_form": wrong_form, "saved_live": live}
 
 
 _TAIL_WORD = re.compile(r"[^\W\d_]+$")

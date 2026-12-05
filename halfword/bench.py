@@ -254,6 +254,7 @@ def measure(pred_factory, text: str, rows: list | None = None, noise: float = 0.
 
     out = {
         "saved": round(100 * r["saved"] / r["chars"], 3) if r["chars"] else 0.0,
+        "saved_live": round(100 * r.get("saved_live", 0.0) / r["chars"], 3) if r["chars"] else 0.0,
         "shown_1k": round(1000 * r["shown"] / r["chars"], 1) if r["chars"] else 0.0,
         "prec": round(100 * r["accepted"] / r["shown"], 2) if r["shown"] else 0.0,
         "shown": r["shown"], "accepted": r["accepted"],
@@ -341,7 +342,9 @@ def compare(cur: dict, base: dict) -> tuple[list[str], bool, bool]:
                 bad.append(f"ложных замен {dff:+.2f} на 1000 слов")
         worse = worse or bool(bad)
         better = better or ds > 0.05 or (ds >= -0.01 and dp > 0.5)
-        lines.append(f"{name}: экономия {b['saved']:.2f}→{m['saved']:.2f} ({ds:+.2f}), верных {b['prec']:.1f}→"
+        dl = (f", вживую {b['saved_live']:.2f}→{m['saved_live']:.2f} ({m['saved_live'] - b['saved_live']:+.2f})"
+              if "saved_live" in b and "saved_live" in m else f", вживую ~{m.get('saved_live', 0):.2f}")
+        lines.append(f"{name}: экономия {b['saved']:.2f}→{m['saved']:.2f} ({ds:+.2f}){dl}, верных {b['prec']:.1f}→"
                      f"{m['prec']:.1f} ({dp:+.1f}), p95 {b['p95_ms']:.2f}→{m['p95_ms']:.2f} мс"
                      + (f", исправлено {b['fixed_ok_pct']:.1f}→{m['fixed_ok_pct']:.1f}%, ложных "
                         f"{b['false_fix_1k']:.2f}→{m['false_fix_1k']:.2f}" if "fixed_ok_pct" in b and "fixed_ok_pct" in m
@@ -360,11 +363,15 @@ def _noise_part(m: dict) -> str:
 
 def report(res: dict) -> str:
     mi = res["model"]
-    lines = [f"модель: обучение {mi['train_s']} с, слов {mi['words']}, биграмм {mi['bi']}, триграмм {mi['tri']}, "
+    from . import accept as A
+    cur, src = A.load()
+    lines = [f"вживую: потолок стенда × доля принятых верных подсказок по длине ({src}: "
+             + ", ".join(f"{k}{'+' if k == A.TOP else ''} симв. {v:.0%}" for k, v in cur.items()) + ")",
+             f"модель: обучение {mi['train_s']} с, слов {mi['words']}, биграмм {mi['bi']}, триграмм {mi['tri']}, "
              f"{mi['size_mb']} МБ, текстов {mi['texts']}"]
     for name, m in res["corpora"].items():
         lines.append(
-            f"{name:9} {m['chars']:6} симв. | экономия {m['saved']:6.2f}% | показов на 1000 {m['shown_1k']:5.1f} | "
+            f"{name:9} {m['chars']:6} симв. | экономия {m['saved']:6.2f}% (вживую ~{m.get('saved_live', 0):.2f}%) | показов на 1000 {m['shown_1k']:5.1f} | "
             f"верных {m['prec']:5.1f}% | в слове {m['word_shown']} ({m['word_prec']:.1f}%) | "
             f"форма {m['wrong_form']}/{m['shown'] - m['accepted']} ({m['form_pct']:.1f}% ошибок) | "
             f"след. слово {m['next_shown']} ({m['next_prec']:.1f}%) | suggest p50 {m['p50_ms']:.2f} "
@@ -541,7 +548,7 @@ def _brief(spec: str, res: dict, base: dict | None) -> str:
     for name, m in res["corpora"].items():
         b = (base or {}).get("corpora", {}).get(name)
         d = f" ({m['saved'] - b['saved']:+.2f} / {m['prec'] - b['prec']:+.1f})" if b else ""
-        out.append(f"{spec or 'как есть':42} {name:8} экономия {m['saved']:6.2f} верных {m['prec']:5.1f}{d} | "
+        out.append(f"{spec or 'как есть':42} {name:8} экономия {m['saved']:6.2f} вживую {m.get('saved_live', 0):5.2f} верных {m['prec']:5.1f}{d} | "
                    f"на 1000 {m['shown_1k']:5.1f} | в слове {m['word_shown']} {m['word_prec']:.1f}% "
                    f"{m['word_saved']} | след. {m['next_shown']} {m['next_prec']:.1f}% {m['next_saved']} "
                    f"| форма {m['form_pct']:.1f}% p95 {m['p95_ms']:.2f}"
