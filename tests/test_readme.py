@@ -49,6 +49,7 @@ class ReadmeTest(unittest.TestCase):
             ("короче 3 символов не показываем", cfg.min_insert_chars, 3),
             ("меньше 180 мс) — только от 4 символов", (cfg.fast_typing_ms, cfg.fast_min_insert), (180, 4)),
             ("`max_extra_words`, по умолчанию 0", cfg.max_extra_words, 0),
+            ("новая версия ставится\nтолько по нажатию", cfg.auto_update, False),
         ]
         for text, code, said in facts:
             with self.subTest(text=text):
