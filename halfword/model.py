@@ -357,6 +357,8 @@ class Predictor:
         self.min_insert = 2           # подсказку короче (символов) не показывать
         self.next_min_tri = 0         # следующее слово без префикса: опора в триграмме не меньше
         self.short_penalty = 0.02     # +к порогу за каждый символ префикса короче 4
+        self.levels_off = ()          # T-146: уровни своей модели, которые не показывать (uni, fix, lex)
+        self.tri_min_conf = 0.0       # T-146: порог для уровня tri своей модели
         self.typo_penalty = 1.0       # дополнение при одной ошибке в префиксе: множитель вероятности; 0 — выключено
         self.typo_min_prefix = 3      # исправлять префикс не короче стольких букв
         self.typo_min_conf = 0.6      # порог показа исправления (выше обычного)
@@ -738,9 +740,12 @@ class Predictor:
         if not prefix and text and not ends_space:
             return None
         s = self._complete(c2, c1, prefix, sent_start)
-        if s is None and self.typo_penalty > 0 and len(prefix) >= self.typo_min_prefix:
+        if s is not None and (s.level in self.levels_off or (s.level == "tri" and s.confidence < self.tri_min_conf)):
+            s = None  # T-146: у слабой своей модели эти подсказки чаще мимо (стенд и журнал)
+        if (s is None and self.typo_penalty > 0 and len(prefix) >= self.typo_min_prefix
+                and "fix" not in self.levels_off):
             s = self._typo_fix(c2, c1, prefix, sent_start)
-        lex = self.lex_weight > 0 and self.lexicons is not None and prefix
+        lex = self.lex_weight > 0 and self.lexicons is not None and prefix and "lex" not in self.levels_off
         if s is None and lex and self.lex_before_pub:
             s = self._lex(prefix, sent_start)
         if s is None and self.pub is not None:
