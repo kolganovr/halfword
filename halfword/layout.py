@@ -239,6 +239,7 @@ class LayoutFix:
     closed: bool = True  # слово закончено разделителем; False — подсказка посреди слова
     switch: bool = True  # переключить раскладку окна на язык перевода; False — человек уже пишет в нужной
                          # («main b stable»: «b» исправлено задним числом, окно остаётся английским)
+    complete: bool = False  # недописанное слово дописано до целого («приве» -> «привет»): после него пробел
 
 
 @dataclass
@@ -767,9 +768,13 @@ class LayoutDetector:
         best = lex.best_with_prefix(conv)
         if best is None or best[1] < self.p.auto_conv_known:
             return None
-        word = _match_case(best[0], t.conv_core)
+        # перевод набранного сам слово («ltkf» -> «дела»): переводим ровно его, без пробела после, а не самое частое
+        # слово с этим началом («делать») — чем человек допишет слово, неизвестно (D-066, T-137). Обрывок («приве»,
+        # «handof») дописываем до частого слова, как раньше (T-130)
+        whole = lex.zipf(conv) <= 0
+        word = _match_case(best[0], t.conv_core) if whole else t.conv_core
         fix = LayoutFix(erase=len(t.core), insert=word, original=t.core, to_cyr=t.to_cyr, words=1,
-                        margin=best[1], auto=False, closed=False)
+                        margin=best[1], auto=False, closed=False, complete=whole)
         return fix
 
     def _fix(self, text: str, chain: list[_Tok], total: float, auto: bool, closed: bool) -> LayoutFix:

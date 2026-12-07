@@ -287,7 +287,7 @@ class LayoutAppTest(unittest.TestCase):
         self.assertEqual(self.show().replace, 6)
         self.field.text = "ghbdtn ltkf"          # в поле больше, чем в буфере
         self.me._accept()
-        self.assertEqual(self.field.text, "ghbdtn делать ")
+        self.assertEqual(self.field.text, "ghbdtn дела")      # ровно набранное, без пробела (D-066, T-137)
 
     def test_tab_layout_no_fix_in_field_erases_nothing(self):
         self.me = self.make("suggest")
@@ -320,6 +320,40 @@ class LayoutAppTest(unittest.TestCase):
                 self.me._sync_field()
             self.assertTrue(self.me.buf.endswith(phrase), (seed, self.me.buf[-30:]))
             self.assertTrue(self.me.sync_ok, seed)
+
+    def test_resync_after_divergence_keeps_typed_letters(self):
+        """T-142: буфер разошёлся с полем (в поле осталось то, чего буфер не знает), а поле в терминале отстаёт
+        на 1-2 буквы. Каждая пересверка брала отстающее поле и теряла очередную букву: «cvjnhb» в буфере стало
+        «cvj», плашка устарела, сверка выключилась. Теперь набранное клавишами дописывается к полю."""
+        prompt = "─" * 40 + "\n❯ "
+        for lag_n in (1, 2):
+            self.exe_name = "windowsterminal.exe"
+            self.me = self.make("suggest")
+            self.me._handle("char", "x")
+            self.me._reset_buf("─" * 60)     # буфер не знает, что в поле
+            self.me.keyed = ""
+            self.field.text = "с"            # кириллическая «с», которую буфер не видел
+            lag = [0]
+
+            def before(n):
+                s = (prompt + self.field.text[:len(self.field.text) - lag[0]]).rstrip(" ")
+                return "─" * 60 if not n or n > A.SYNC_CHARS else s[-n:]
+            self.me.caret = SimpleNamespace(is_password=lambda h: False, text_before_caret=before)
+            for ch in "cvjnhb":
+                self.type_(ch)
+                lag[0] = min(lag_n, len(self.field.text))
+                self.me._sync_field()
+            lag[0] = 0
+            self.me._sync_field()
+            self.assertTrue(self.me.buf.endswith("cvjnhb"), (lag_n, self.me.buf[-12:]))
+            self.assertTrue(self.me.sync_ok, lag_n)
+
+    def test_field_merge_keyed(self):
+        # буфер испорчен, но набранное клавишами известно: дописываем к полю то, чего в нём ещё нет
+        self.assertEqual(A.field_merge("──\n❯ сj", "──\n❯ сc", 12, "cvj"), "──\n❯ сcvj")
+        self.assertEqual(A.field_merge("──\n❯ x", "──\n❯ сcvj", 12, "cvj"), "──\n❯ сcvj")   # поле уже всё содержит
+        self.assertEqual(A.field_merge("ащк ", "for ", 12, "ащк "), "for ")                   # другая раскладка
+        self.assertEqual(A.field_merge("zz", "текст поля", 12, "ab"), "текст поля")
 
     def test_field_merge(self):
         self.assertEqual(A.field_merge("──\n❯lf", "──\n❯ l"), "──\n❯ lf")    # поле отстало: дописали набранное

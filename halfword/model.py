@@ -714,7 +714,7 @@ class Predictor:
         if fix is None:
             return None
         return Suggestion(insert=fix.insert, word=fix.insert.strip(), confidence=fix.margin, level="layout",
-                          whole_word=not fix.closed, replace=fix.erase, fix=fix)
+                          whole_word=fix.complete, replace=fix.erase, fix=fix)  # переведено ровно набранное — без пробела (D-066)
 
     def suggest(self, text: str, layout_text: str | None = None) -> Suggestion | None:
         """layout_text — текст для детектора раскладки, если он короче text (после «нижней границы»: что уже

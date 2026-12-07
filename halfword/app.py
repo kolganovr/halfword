@@ -156,7 +156,7 @@ def _nospace(s: str) -> str:
     return _ws_free(s)
 
 
-def field_merge(buf: str, field: str, lag_max: int = SYNC_LAG) -> str:
+def field_merge(buf: str, field: str, lag_max: int = SYNC_LAG, keyed: str = "") -> str:
     """Буфер разошёлся с полем: взять поле, но дописать набранное, которого в нём ещё нет.
 
     Поле отстаёт (Claude Code в терминале рисует нажатие с опозданием, на быстром наборе до 5–6 символов),
@@ -164,6 +164,12 @@ def field_merge(buf: str, field: str, lag_max: int = SYNC_LAG) -> str:
     (T-106, T-108: «halfword» в буфере стало «halfrd»). Если конец поля совпадает с буфером без k последних
     символов (сравниваем до 8 непробельных символов, не меньше 2), эти k символов дописываем.
     Иначе поле — правда целиком (буквы в буфере другой раскладки после Alt+Shift: «ащк» вместо «for»).
+
+    keyed — последние буквы, набранные клавишами подряд (не из буфера). Буфер, уже испорченный прошлой пересверкой,
+    с полем не сходится ни при каком k, и каждое следующее нажатие снова брало отстающее поле: терялась очередная
+    буква, «cvjnhb» в буфере становилось «cvj», плашка устаревала, через 5 расхождений сверка выключалась, а
+    автозамена потом стирала по испорченному буферу: «cvсмотреть» (T-142). Конец поля совпал с началом keyed —
+    дописываем остаток keyed.
     """
     f = field.rstrip(" ")
     fs = _nospace(f)
@@ -173,6 +179,13 @@ def field_merge(buf: str, field: str, lag_max: int = SYNC_LAG) -> str:
         m = min(8, len(hs), len(fs))
         if m >= 2 and fs[-m:] == hs[-m:]:
             return join_field(f, buf[len(head):])
+    ks = _nospace(keyed)
+    if ks and not fs.endswith(ks):
+        for k in range(1, len(keyed)):
+            head = keyed[:len(keyed) - k]
+            hs = _nospace(head)
+            if hs and fs.endswith(hs):
+                return join_field(f, keyed[len(head):].lstrip(" ") if f.endswith(" ") else keyed[len(head):])
     return field
 
 
@@ -267,6 +280,7 @@ class App:
         self.overlay = Overlay(self.root, self.cfg.font, theme=self.cfg.overlay_theme)
         self.key_hint = "→" if self.shared.accept_right else "Tab"
         self.buf = ""
+        self.keyed = ""       # последние буквы, набранные клавишами подряд: пересверка с отстающим полем (T-142)
         self.buf_off = 0      # абсолютная позиция начала buf (буфер — скользящее окно BUF_MAX)
         self.history: dict[int, Suggestion] = {}  # показанные подсказки по id: Tab вставляет ту, что была на плашке
         self.shown_id = 0
@@ -901,6 +915,7 @@ class App:
             self.need_check = True
             self.pending_reload = False
             self.sync_ok, self.sync_miss = True, 0
+            self.keyed = ""
             self.exe = process_name(hwnd)
             self.blocked = self.exe in self.cfg.blacklist
             self.password = False
@@ -945,11 +960,13 @@ class App:
             if not re.match(rf"[{WORD_CH}\-'’]", ch):
                 self._learn(self.buf)
             self._append(ch)
+            self.keyed = (self.keyed + ch)[-TERMINAL_LAG:]
             self.dismissed = False
             self._layout_auto(ch)
         elif kind == "bs":
             self._miss_bs(self.buf[-1:])
             self.buf = self.buf[:-1]
+            self.keyed = self.keyed[:-1]
             self._unlearn_if_erased()
             self.usage.bs()
             self.dismissed = False
@@ -970,6 +987,7 @@ class App:
                 self.learned = None
             self.usage.reset(args[0] if args else "")
             self._reset_buf()
+            self.keyed = ""
             self.need_check = True
             self.pending_reload = False
         elif kind == "dismiss":
@@ -1507,7 +1525,7 @@ class App:
         log.debug("буфер разошёлся с полем — перечитал %s симв.", len(full))
         if DEBUG:
             log.debug("  буфер %r, поле %r, полное %r", self.buf[-16:], field[-16:], full[-16:])
-        self._reset_buf(field_merge(self.buf, full, self._sync_lag()))
+        self._reset_buf(field_merge(self.buf, full, self._sync_lag(), self.keyed))
         self.usage.reset("resync")
 
     def _sync_lag(self) -> int:
@@ -1528,6 +1546,7 @@ class App:
         erase — сначала стереть столько символов (Backspace с меткой MAGIC: хук их не считает набором).
         """
         self.shared.inserting = self.shared.typing = True
+        self.keyed = ""  # дальше в поле наша вставка, а не набранное клавишами
         try:
             for _ in range(erase):
                 send_key(VK_BACK, extra=MAGIC)
