@@ -17,7 +17,7 @@ from halfword.caret import SelectionTooLong
 from halfword.layout import KeyMap, LayoutDetector
 from halfword.model import BaseModel, Predictor, UserModel
 from halfword.winhook import LayoutPair
-from tests.test_app_usage import make_app
+from tests.test_app_usage import make_app, test_cfg
 
 RU, EN, KA = 0x4190419, 0x4090409, 0x4370437  # русская, английская, грузинская
 CORPUS = ["привет как дела у тебя"] * 10 + ["привет мир"] * 3 + ["сегодня хорошая погода"] * 6 + \
@@ -54,6 +54,7 @@ class LayoutAppTest(unittest.TestCase):
         self.switched = []
         self.later = []
         self.exe_name = "notepad.exe"
+        self.hwnd = 1234             # окно с фокусом
         self.saved = []
         det = self.det
         det.never, det.known = set(), (lambda w: 0)
@@ -66,7 +67,7 @@ class LayoutAppTest(unittest.TestCase):
             return True
 
         patches = [
-            mock.patch.object(A, "user32", SimpleNamespace(GetForegroundWindow=lambda: 1234)),
+            mock.patch.object(A, "user32", SimpleNamespace(GetForegroundWindow=lambda: self.hwnd)),
             mock.patch.object(A, "process_name", lambda h: self.exe_name),
             mock.patch.object(A, "send_key", self.field.key),
             mock.patch.object(A, "send_text", self.field.send),
@@ -82,10 +83,8 @@ class LayoutAppTest(unittest.TestCase):
 
     def make(self, mode="auto", detector=True):
         me = make_app(Path(self.tmp.name))
-        me.cfg = SimpleNamespace(blacklist=[], learn=False, context_read_chars=0, llm_after_enter=True,
-                                 min_insert_chars=2, fast_typing_ms=0, fast_min_insert=4, layout_mode=mode,
-                                 layout_hotkey="pause", layout_never=[], save=lambda: self.saved.append(1),
-                                 layout_auto_off=["code.exe", "windowsterminal.exe"])
+        me.cfg = test_cfg(min_insert_chars=2, layout_mode=mode, layout_auto_off=["code.exe", "windowsterminal.exe"])
+        me.cfg.save = lambda: self.saved.append(1)
         me.predictor = Predictor(BaseModel.train(CORPUS), UserModel())
         me.predictor.layout_fix = mode != "off"
         me.root = SimpleNamespace(after=lambda ms, fn, *a: self.later.append((ms, fn, a)))
@@ -282,7 +281,7 @@ class LayoutAppTest(unittest.TestCase):
 
     def test_tab_layout_checks_field_before_erase(self):
         """T-107: поле разошлось с буфером (терминал) — Tab не стирает по буферу, а пересчитывает исправление по полю."""
-        self.me = self.make("hint")
+        self.me = self.make("suggest")
         self._field_caret()
         self.type_("ghbdtn")
         self.assertEqual(self.show().replace, 6)
@@ -291,7 +290,7 @@ class LayoutAppTest(unittest.TestCase):
         self.assertEqual(self.field.text, "ghbdtn делать ")
 
     def test_tab_layout_no_fix_in_field_erases_nothing(self):
-        self.me = self.make("hint")
+        self.me = self.make("suggest")
         self._field_caret()
         self.type_("ghbdtn")
         self.assertIsNotNone(self.show())
@@ -307,7 +306,7 @@ class LayoutAppTest(unittest.TestCase):
         for seed in range(20):
             rnd = random.Random(seed)
             self.exe_name = "windowsterminal.exe"
-            self.me = self.make("hint")
+            self.me = self.make("suggest")
             self.field.text = ""
             lag = [0]
 
@@ -399,6 +398,21 @@ class LayoutAppTest(unittest.TestCase):
                                         text_before_caret=lambda n: (self.field.text[:len(self.field.text) - lag[0]])[-n:])
         self.me._accept(sid=self.me.shown_id)
         self.assertEqual(self.field.text, "можно комит и делай handoff ")
+
+    def test_tab_in_terminal_after_lost_letters_keeps_trailing_space(self):
+        """T-140: терминал потерял в буфере «rn» (буфер «…ghjt », плашка «у нас новый прое »), а поле отдаёт без
+        пробела в конце: «…ghjtrn». Пересчёт по полю без пробела стирал на символ меньше: «…gпроект»."""
+        self.exe_name = "windowsterminal.exe"
+        self.me = self.make("suggest")
+        self.type_("e yfc yjdsq ghjt ")
+        s = self.show()
+        self.assertEqual((s.insert, s.replace), ("у нас новый прое ", 17))
+        self.field.text = "e yfc yjdsq ghjtrn "
+        self.me.caret = SimpleNamespace(is_password=lambda h: False,
+                                        text_before_caret=lambda n: self.field.text.rstrip(" ")[-n:])
+        self.me._accept(sid=self.me.shown_id)
+        self.assertEqual(self.field.text, "у нас новый проект ")
+        self.assertEqual(self.me.buf, "у нас новый проект ")
 
     def test_tab_on_stale_fix_without_new_fix_erases_nothing(self):
         self.me = self.make("suggest")
@@ -497,12 +511,12 @@ class LayoutAppTest(unittest.TestCase):
         self.assertEqual(self.field.text, "привет ")   # выделения нет — перевели последнее слово
 
     def test_hotkey_off_in_blacklisted_process_returns_key(self):
-        self.exe_name = "keepass.exe"
         self.me = self.make("suggest")
         self.me.cfg.blacklist = ["keepass.exe"]
-        self.me._handle("reset", "x")
-        self.me.blocked = True
+        self.assertFalse(self.me.blocked)
+        self.exe_name, self.hwnd = "keepass.exe", 5678  # фокус ушёл в программу из чёрного списка
         self.me._handle("layout_key", W.VK_PAUSE)
+        self.assertTrue(self.me.blocked)
         self.assertEqual(self.field.ops, [("key", W.VK_PAUSE, W.MAGIC)])
         self.me._handle("layout_key", 0)    # двойной Shift: возвращать нечего
         self.assertEqual(len(self.field.ops), 1)

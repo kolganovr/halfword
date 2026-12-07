@@ -184,6 +184,7 @@ class Episode:
         self.tail = ""
         self.low = 0               # насколько глубоко стирал в принятое (≤ 0)
         self.fix_t = 0.0
+        self.lat = None             # T-120: мс от нажатия до отрисовки первого показа
 
     def record(self, now: float) -> dict:
         r = dict(t=int(self.t0), app=self.app, src=self.src, pos=self.pos, words=self.words0,
@@ -199,6 +200,8 @@ class Episode:
             r["miss"] = self.miss
         if self.conf is not None:
             r["conf"], r["lvl"], r["plen"] = round(self.conf, 3), self.lvl, self.plen
+        if self.lat is not None:
+            r["lat"] = self.lat
         return r
 
 

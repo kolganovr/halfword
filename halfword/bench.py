@@ -29,6 +29,7 @@ import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from . import accept as ACC
 from . import config as C
 from . import lm, rerank
 from .corpus import claude_messages, iter_telegram, read_text_file, telegram_messages, text_files
@@ -256,6 +257,9 @@ def measure(pred_factory, text: str, rows: list | None = None, noise: float = 0.
     out = {
         "saved": round(100 * r["saved"] / r["chars"], 3) if r["chars"] else 0.0,
         "saved_live": round(100 * r.get("saved_live", 0.0) / r["chars"], 3) if r["chars"] else 0.0,
+        # T-120: вживую минус цена взгляда на непринятые показы (accept.GLANCE нажатий за показ)
+        "saved_net": round(100 * (r.get("saved_live", 0.0) - ACC.GLANCE * r.get("ignored", 0.0)) / r["chars"], 3)
+        if r["chars"] else 0.0,
         "shown_1k": round(1000 * r["shown"] / r["chars"], 1) if r["chars"] else 0.0,
         "prec": round(100 * r["accepted"] / r["shown"], 2) if r["shown"] else 0.0,
         "shown": r["shown"], "accepted": r["accepted"],
@@ -416,6 +420,7 @@ def _load_cfg(synthetic: bool):
     if synthetic:
         cfg = C.Config()
         cfg.claude_weight = 4.0  # второй выдуманный корпус учится, как сообщения Claude с весом из замеров
+        cfg.lm = False  # сеть лежит в %USERPROFILE%\.halfword не у всех: без неё результат одинаков на любой машине (T-136)
         return cfg
     if not C.CONFIG_FILE.exists():
         return C.Config()  # Config.load() без файла записал бы его
@@ -549,7 +554,7 @@ def _brief(spec: str, res: dict, base: dict | None) -> str:
     for name, m in res["corpora"].items():
         b = (base or {}).get("corpora", {}).get(name)
         d = f" ({m['saved'] - b['saved']:+.2f} / {m['prec'] - b['prec']:+.1f})" if b else ""
-        out.append(f"{spec or 'как есть':42} {name:8} экономия {m['saved']:6.2f} вживую {m.get('saved_live', 0):5.2f} верных {m['prec']:5.1f}{d} | "
+        out.append(f"{spec or 'как есть':42} {name:8} экономия {m['saved']:6.2f} вживую {m.get('saved_live', 0):5.2f} чистая {m.get('saved_net', 0):5.2f} верных {m['prec']:5.1f}{d} | "
                    f"на 1000 {m['shown_1k']:5.1f} | в слове {m['word_shown']} {m['word_prec']:.1f}% "
                    f"{m['word_saved']} | след. {m['next_shown']} {m['next_prec']:.1f}% {m['next_saved']} "
                    f"| форма {m['form_pct']:.1f}% p95 {m['p95_ms']:.2f}"

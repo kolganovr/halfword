@@ -12,6 +12,9 @@ from halfword import bench
 from halfword.model import BaseModel, Predictor, UserModel
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "golden_suggest.json"
+# второй эталон (T-136): текущие умолчания (решающая модель, словарь, основа 0.5, порог 3 символа), без сети;
+# переснимать только при намеренной смене подсказок, с записью D-xxx: python -X utf8 -m tests.test_golden --write-now
+FIXTURE_NOW = Path(__file__).resolve().parent / "fixtures" / "golden_suggest_now.json"
 SYL = ["ка", "ро", "ми", "ту", "ле", "ша", "до", "ви", "на", "пе", "зо", "лу", "ти", "го", "ры"]
 
 
@@ -19,15 +22,17 @@ def _made_up_words(rng: random.Random, n: int) -> list[str]:
     return ["".join(rng.choice(SYL) for _ in range(rng.randint(2, 4))) for _ in range(n)]
 
 
-def cases() -> list:
-    """2000+ позиций: дописывание, следующее слово, основа; личный словарь растёт по ходу, есть запрет и кэш поля."""
+OLD = {"min_conf_word": 0.35, "short_penalty": 0.07, "max_extra_words": 2, "min_insert": 2, "lex_weight": 0.0,
+       "stem_cover": 0.6, "min_conf_next": 0.4, "rerank": None}
+
+
+def cases(overrides: dict | None = None) -> list:
+    """2000+ позиций: дописывание, следующее слово, основа; личный словарь растёт по ходу, есть запрет и кэш поля.
+    overrides None — настройки первого эталона (OLD), {} — умолчания Config без сети (FIXTURE_NOW)."""
     cfg = bench._load_cfg(synthetic=True)
     train, tests, _meta = bench.load_corpora(cfg, None, synthetic=True)
     base = BaseModel.train(train)
-    p = bench.make_predictor(base, cfg, {"min_conf_word": 0.35, "short_penalty": 0.07,
-                                         "max_extra_words": 2, "min_insert": 2,
-                                         "lex_weight": 0.0, "stem_cover": 0.6,
-                                         "min_conf_next": 0.4, "rerank": None})  # настройки эталона (основа и след. слово — до T-115) (min_insert 2 — до D-046; словарь — после)
+    p = bench.make_predictor(base, cfg, OLD if overrides is None else overrides)  # настройки эталона (основа и след. слово — до T-115) (min_insert 2 — до D-046; словарь — после)
     rng = random.Random(7)
     words = _made_up_words(rng, 300)
     # личный словарь: выдуманные слова и фразы из корпуса
@@ -75,9 +80,20 @@ class GoldenTest(unittest.TestCase):
         diff = [i for i, (a, b) in enumerate(zip(got, want)) if a != b]
         self.assertEqual(diff[:10], [], f"{len(diff)} подсказок отличаются от эталона")
 
+    def test_current_defaults_unchanged(self):
+        want = json.loads(FIXTURE_NOW.read_text(encoding="utf-8"))
+        got = json.loads(json.dumps(cases({}), ensure_ascii=False))
+        self.assertEqual(len(got), len(want))
+        self.assertTrue(any(r[0] != "doc" and len(r) > 2 and r[4] == "rr" for r in want))  # решающая модель в деле
+        diff = [i for i, (a, b) in enumerate(zip(got, want)) if a != b]
+        self.assertEqual(diff[:10], [], f"{len(diff)} подсказок отличаются от эталона на текущих умолчаниях")
+
 
 if __name__ == "__main__":
-    if "--write" in sys.argv:
+    if "--write-now" in sys.argv:
+        FIXTURE_NOW.write_text(json.dumps(cases({}), ensure_ascii=False), encoding="utf-8")
+        print("эталон на текущих умолчаниях записан")
+    elif "--write" in sys.argv:
         FIXTURE.write_text(json.dumps(cases(), ensure_ascii=False), encoding="utf-8")
         print("эталон записан")
     else:

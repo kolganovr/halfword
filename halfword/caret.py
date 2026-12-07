@@ -143,6 +143,35 @@ class CaretLocator:
             log.debug("UIA text: %s", e)
         return None
 
+    def text_after_caret(self, max_chars: int = 1) -> str | None:
+        """Текст сразу после курсора (UIA). None — поле не отдаёт текст; пустая строка — курсор в конце."""
+        if not self._uia:
+            return None
+        m = self._mod
+        try:
+            el = self._uia.GetFocusedElement()
+            if not el or el.CurrentIsPassword:
+                return None
+            rng = None
+            pat = el.GetCurrentPattern(m.UIA_TextPattern2Id)
+            if pat:
+                _active, rng = pat.QueryInterface(m.IUIAutomationTextPattern2).GetCaretRange()
+            else:
+                pat = el.GetCurrentPattern(m.UIA_TextPatternId)
+                if pat:
+                    sel = pat.QueryInterface(m.IUIAutomationTextPattern).GetSelection()
+                    if sel and sel.Length:
+                        rng = sel.GetElement(0)
+            if rng is None:
+                return None
+            r = rng.Clone()
+            r.MoveEndpointByRange(m.TextPatternRangeEndpoint_Start, rng, m.TextPatternRangeEndpoint_End)
+            r.MoveEndpointByUnit(m.TextPatternRangeEndpoint_End, m.TextUnit_Character, max_chars)
+            return r.GetText(max_chars).replace("\r", "\n")
+        except Exception as e:
+            log.debug("UIA text after: %s", e)
+        return None
+
     def selected_text(self, max_chars: int = 2000) -> str | None:
         """Выделенный текст в поле с фокусом (UIA TextPattern). Пустая строка — выделения нет;
         None — UIA недоступна или поле не отдаёт текст (тогда считаем, что выделения нет).

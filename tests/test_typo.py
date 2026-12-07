@@ -116,10 +116,6 @@ class ProbableTyposTest(unittest.TestCase):
             self.assertEqual(typo.is_probable_typo(w, UNI, [RU_LEX, EN_LEX], 5), w in got, w)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PrefixVariantsTest(unittest.TestCase):
     def test_kinds(self):
         got = typo.prefix_variants("пирв")
@@ -135,3 +131,7 @@ class PrefixVariantsTest(unittest.TestCase):
         got = typo.prefix_variants("поздравляю", 12)
         self.assertEqual(len(got), 12)
         self.assertEqual(got[0], "опздравляю")  # перестановки идут первыми
+
+
+if __name__ == "__main__":
+    unittest.main()

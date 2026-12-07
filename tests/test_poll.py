@@ -97,7 +97,9 @@ class WakeTkTest(unittest.TestCase):
             self.root.update()
             time.sleep(0.001)
         self.assertEqual(me.handled, ["char"])
-        self.assertLess(time.monotonic() - t0, 0.05 + 0.08)  # без будильника ждали бы 10 с
+        # без будильника ждали бы 10 с; запас 0.3 с: на загруженном ноутбуке (весь набор тестов, Halfword рядом)
+        # круг tk опаздывал на 10-20 мс сверх прежних 0.08 и тест падал через раз, не находя ошибки
+        self.assertLess(time.monotonic() - t0, 0.05 + 0.3)
         self.assertEqual(me._poll_ms, 8)
 
 

@@ -1,6 +1,7 @@
 import time
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from halfword import app as A
 from halfword.config import Config
@@ -39,7 +40,9 @@ class ManageLLMTest(unittest.TestCase):
                               start=lambda: calls.append("start"), stop=lambda r="": calls.append(("stop", r)))
         me = SimpleNamespace(cfg=Config(), shared=SimpleNamespace(enabled=True), llm=llm, tray=None,
                              power_checked=0.0, on_ac=True, last_key=time.time() - last_key_ago, llm_res=None)
-        A.on_ac_power = lambda: on_ac
+        p = mock.patch.object(A, "on_ac_power", lambda: on_ac)  # не портить модуль для следующих тестов
+        p.start()
+        self.addCleanup(p.stop)
         return me, calls
 
     def test_starts_on_ac_when_typing(self):

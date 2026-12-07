@@ -90,16 +90,34 @@ def typed_after(buf: str, buf_off: int, text: str, off: int) -> str | None:
     return buf[cut:]
 
 
-def field_agrees(buf: str, field: str, lag_max: int = SYNC_LAG) -> bool:
+_LINE_PAD_RE = re.compile(r"[ \t]*\n[ \t]*")
+
+
+def line_pad_free(s: str) -> str:
+    """Убрать пробелы у переводов строк: многострочный ввод Claude Code в терминале приходит из UIA со строками,
+    добитыми пробелами до ширины окна, и с отступом в 2 пробела у каждой следующей строки (T-131)."""
+    return _LINE_PAD_RE.sub("\n", s)
+
+
+def field_agrees(buf: str, field: str, lag_max: int = SYNC_LAG, ahead: int = 0) -> bool:
     """Конец буфера совпадает с текстом поля перед курсором (поле может отставать на lag_max символов).
 
-    Пробелы в конце не сравниваем: терминал (Windows Terminal) отдаёт строку без них — «❯ » приходит как «❯».
+    ahead — поле может и опережать буфер: в терминале нажатие уже нарисовано, а его событие ещё в очереди
+    главного потока. Без этого сверка «чинила» буфер полем, и очередное событие дописывало ту же букву второй
+    раз («воппро», «вопросо поводу»); после 5 таких расхождений сверка выключалась с испорченным буфером, и
+    автозамена раскладки пропускала каждое слово (поле с буфером не совпадает).
+
+    Пробелы и переводы строк не сравниваем совсем: терминал отдаёт строку без пробелов в конце («❯ » как «❯»),
+    многострочный ввод Claude Code приходит с добивкой строк и отступами (T-131), а длинная строка ввода
+    переносится по словам: в поле «сохранил\n  на D», в буфере «сохранил на D». Каждое такое нажатие
+    считалось расхождением, через 5 сверка выключалась, а до того буфер «чинился» полем и терял буквы:
+    в слове пропадали две буквы, и плашка предлагала не то слово (T-141).
     """
-    f = field.rstrip(" ")
+    b0, f = _ws_free(buf), _ws_free(field)
     if not f:
         return True
     for lag in range(lag_max + 1):
-        b = buf[:len(buf) - lag].rstrip(" ")
+        b = b0[:len(b0) - lag]
         if not b:
             if lag == 0:
                 return True  # буфер пуст: сверять не с чем
@@ -107,11 +125,35 @@ def field_agrees(buf: str, field: str, lag_max: int = SYNC_LAG) -> bool:
         n = min(len(b), len(f))
         if b[-n:] == f[-n:]:
             return True
+    for j in range(1, min(ahead, len(f) - 1) + 1):
+        fj = f[:len(f) - j]
+        n = min(len(b0), len(fj))
+        if n >= 2 and b0[-n:] == fj[-n:]:
+            return True
     return False
 
 
+def _ws_free(s: str) -> str:
+    """Текст без пробелов и переводов строк: сверяем только видимые символы."""
+    return _WS_RE.sub("", s)
+
+
+_WS_RE = re.compile(r"\s+")
+
+
+PROMPT_CHARS = set("❯>$#%")
+
+
+def join_field(field: str, tail: str) -> str:
+    """Текст поля + набранное, которого в поле ещё нет. Терминал отдаёт строку без пробела в конце: «❯ » приходит
+    как «❯», и склейка давала «❯lf vj;tim»: приглашение входило в слово, а замена стирала на символ меньше (T-141)."""
+    if tail and field and field[-1] in PROMPT_CHARS and not tail[0].isspace():
+        return field + " " + tail
+    return field + tail
+
+
 def _nospace(s: str) -> str:
-    return s.replace(" ", "")
+    return _ws_free(s)
 
 
 def field_merge(buf: str, field: str, lag_max: int = SYNC_LAG) -> str:
@@ -130,8 +172,24 @@ def field_merge(buf: str, field: str, lag_max: int = SYNC_LAG) -> str:
         hs = _nospace(head)
         m = min(8, len(hs), len(fs))
         if m >= 2 and fs[-m:] == hs[-m:]:
-            return f + buf[len(head):]
+            return join_field(f, buf[len(head):])
     return field
+
+
+NO_SPACE_BEFORE = set(".,!?:;…)]}»\"'-")  # перед ними пробел после принятого слова не нужен
+
+
+def space_needed(after: str | None) -> bool:
+    """Ставить ли пробел после принятого слова, если сразу за курсором стоит after.
+
+    Правка слова в середине фразы: за курсором уже пробел или знак препинания — свой пробел дал бы «слово  дальше»
+    или «слово ,». None (поле не отдаёт текст) и конец поля — пробел как раньше. Одиночный \xa0 в конце Chromium
+    дорисовывает сам (см. caret.text_before_caret): это не пробел пользователя.
+    """
+    if not after or after == "\xa0":
+        return True
+    ch = after[0]
+    return not (ch.isspace() or ch in NO_SPACE_BEFORE)
 
 
 def accept_chunk(insert: str) -> str:
@@ -756,7 +814,11 @@ class App:
         except queue.Empty:
             pass
         if changed:
+            usage, hook = getattr(self, "usage", None), getattr(self, "hook", None)
+            cur0 = usage.cur if usage else None
             self._show_now()
+            if usage and self.shared.visible and getattr(hook, "emit_seq", -1) == self.last_seq:
+                self.root.after_idle(self._lat_done, hook.emit_t, usage.cur if usage.cur is not cur0 else None)
             self.root.after(SHOW_DELAY_MS, self._refresh, self.last_seq)
         if typed:  # текст изменился: генерацию по старому тексту бросаем, по новому — заново
             self.llm.cancel()
@@ -776,6 +838,19 @@ class App:
             self._activity = now
         self._poll_ms = poll_delay(now - self._activity)
         self._poll_job = self.root.after(self._poll_ms, self._poll)
+
+    def _lat_done(self, t0: float, ep):
+        """T-120: от нажатия (хук) до отрисовки плашки, мс; новому показу пишем в журнал, сводка в лог (только числа)."""
+        ms = (time.perf_counter() - t0) * 1000
+        if ep is not None and ep.lat is None:
+            ep.lat = int(ms)
+        lat = self.__dict__.setdefault("_lat", [])
+        lat.append(ms)
+        if len(lat) >= 300:
+            s = sorted(lat)
+            log.info("задержка показа, мс: p50 %.0f p90 %.0f p95 %.0f max %.0f (n %d)",
+                     s[len(s) // 2], s[int(len(s) * .9)], s[int(len(s) * .95)], s[-1], len(s))
+            lat.clear()
 
     def _save(self):
         self.predictor.user.decay(time.time())  # раз в неделю, если приложение не перезапускали
@@ -888,6 +963,11 @@ class App:
             self.anchor = None
             self.dismissed = False
         elif kind == "reset":
+            if args and args[0] == "ctrl-bs" and self.learned and self._end() - self.learned[0] <= 1:
+                # Ctrl+Backspace сразу после выученного слова (принятой подсказки) стирает его целиком: откатить счёт
+                self.predictor.user.unlearn(*self.learned[1:])
+                log.debug("стёртое Ctrl+Backspace слово разучено")
+                self.learned = None
             self.usage.reset(args[0] if args else "")
             self._reset_buf()
             self.need_check = True
@@ -951,7 +1031,7 @@ class App:
         word = word and not s.replace  # замену слова (раскладка, сниппет) по кускам не принимаем
         chunk = accept_chunk(s.insert) if word else s.insert
         last = chunk == s.insert.rstrip()
-        text = chunk + (" " if last and s.whole_word else "")
+        text = chunk + (" " if last and s.whole_word and space_needed(self._after_caret()) else "")
         self.overlay.hide()
         if s.level == "layout":
             cyr = s.fix.to_cyr if s.fix else bool(CYR_RE.search(text))
@@ -987,6 +1067,15 @@ class App:
         self.partial = word and not last
         log.debug("принято (%s%s)", s.level, ", слово" if word else "")
 
+    def _after_caret(self) -> str | None:
+        """Что стоит в поле сразу за курсором: 2 символа (так одиночный \xa0 в конце отличим). None — не знаем."""
+        get = getattr(self.caret, "text_after_caret", None)
+        try:
+            return get(2) if get else None
+        except Exception as e:
+            log.debug("after caret: %s", e)
+            return None
+
     def _fresh_replace(self, s):
         """Замена показана для более короткого текста: после неё допечатаны буквы, а плашка не успела смениться.
 
@@ -1007,7 +1096,7 @@ class App:
         """
         gone = self.buf[-s.replace:].rstrip(" ")
         field = self.caret.text_before_caret(max(SYNC_CHARS, s.replace + self._sync_lag() + 1))
-        if not field or not gone or field.rstrip(" ").endswith(gone):
+        if not field or not gone or _ws_free(field).endswith(_ws_free(gone)):
             return s
         if field_agrees(self.buf, field, self._sync_lag()):
             # поле отстаёт (терминал не дорисовал последние буквы): это не расхождение, буфер вернее. Пересчёт по полю
@@ -1021,10 +1110,16 @@ class App:
         full = self._consistent(self.caret.text_before_caret(self.cfg.context_read_chars) or field)
         if not full.rstrip(" ").endswith(field.rstrip(" ")):
             full = field
+        tail = self.buf[len(self.buf.rstrip(" ")):]
+        if tail and self.exe in TERMINAL_EXES and not full.endswith(" "):
+            # терминал отдаёт строку без пробелов в конце: «…ghjtrn » приходит как «…ghjtrn». Без пробела детектор
+            # видит недописанное слово и стирает на символ меньше: «у нас новый прое » по Tab дало «gпроект» (T-140)
+            full += tail
         self._reset_buf(full)
         self.usage.reset("resync")
         text = self._layout_text()
         s2 = self.predictor._layout_fix(text) if text else None
+        log.info("замена по полю: буфер разошёлся с полем, показано стереть %s, стало %s", s.replace, s2 and s2.replace)
         log.debug("замена по полю: %s", "пересчитана" if s2 else "исправления нет, отменена")
         return s2
 
@@ -1346,7 +1441,10 @@ class App:
     def _refresh(self, seq: int):
         if seq != self.last_seq:
             return  # пришли новые нажатия — посчитаем по ним
-        if self.sync_due or self.pending_reload:
+        if (self.sync_due or self.pending_reload) and getattr(self, "events", None) is not None \
+                and not self.events.empty():
+            pass  # в очереди ещё нажатия: поле их уже показывает, буфер нет — сверим на следующем круге
+        elif self.sync_due or self.pending_reload:
             self._sync_field()
         s = self._suggest()
         if not s:
@@ -1390,11 +1488,12 @@ class App:
             typed = self.buf
             lag = next((k for k in range(min(self._sync_lag(), len(typed)) + 1)
                         if field.rstrip(" ").endswith(typed[:len(typed) - k].rstrip(" "))), 0)
-            self._reset_buf(field + (typed[len(typed) - lag:] if lag else ""))
+            self._reset_buf(join_field(field, typed[len(typed) - lag:] if lag else ""))
             self.usage.reset("reload")
             log.debug("контекст из поля: %s симв.", len(field))
             return
-        if field_agrees(self.buf, field, self._sync_lag()):
+        lag = self._sync_lag()
+        if field_agrees(self.buf, field, lag, ahead=lag):
             self.sync_miss = 0
             return
         self.sync_miss += 1

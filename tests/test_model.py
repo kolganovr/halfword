@@ -19,12 +19,12 @@ class ModelTest(unittest.TestCase):
     def test_complete_word_in_context(self):
         s = self.p.suggest("Привет, как де")
         self.assertIsNotNone(s)
-        self.assertTrue(s.insert.startswith("ла"))
+        self.assertEqual((s.insert, s.level), ("ла", "tri"))
 
     def test_next_word_after_space(self):
         s = self.p.suggest("Поездка в ")
         self.assertIsNotNone(s)
-        self.assertTrue(s.insert.startswith("Казань"))
+        self.assertEqual(s.insert, "Казань")
 
     def test_no_next_word_without_space(self):
         self.assertIsNone(self.p.suggest("Поездка в,"))
@@ -76,7 +76,9 @@ class ModelTest(unittest.TestCase):
 
     def test_roundtrip(self):
         import tempfile, pathlib
-        d = pathlib.Path(tempfile.mkdtemp())
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = pathlib.Path(tmp.name)
         self.p.base.save(d / "b.pkl")
         u = UserModel(); u.learn("<s>", "<s>", "Тест"); u.save(d / "u.json")
         p2 = Predictor(BaseModel.load(d / "b.pkl"), UserModel.load(d / "u.json"))
@@ -84,15 +86,13 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(p2.user.uni["тест"], 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class StatsTest(unittest.TestCase):
     def test_counts_and_report(self):
         import tempfile, pathlib
         from halfword.stats import Stats
-        path = pathlib.Path(tempfile.mkdtemp()) / "s.json"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = pathlib.Path(tmp.name) / "s.json"
         st = Stats(path)
         for _ in range(10):
             st.typed()
@@ -142,4 +142,13 @@ class TypoPrefixTest(unittest.TestCase):
         self.assertIsNone(p.suggest("Скоро поездка"))  # слово набрано целиком
 
     def test_short_prefix_untouched(self):
-        self.assertNotEqual(getattr(self.make(0.9).suggest("Скоро пое"), "level", None), "fix")
+        p = self.make(0.9)
+        self.assertNotEqual(getattr(p.suggest("Скоро пое"), "level", None), "fix")
+        # «пл» = «по» с соседней клавишей: исправлялось бы, но префикс короче typo_min_prefix (3)
+        self.assertIsNone(p.suggest("Скоро пл"))
+        p.typo_min_prefix = 2
+        self.assertEqual(getattr(p.suggest("Скоро пл"), "level", None), "fix")
+
+
+if __name__ == "__main__":
+    unittest.main()

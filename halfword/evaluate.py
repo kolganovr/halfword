@@ -35,6 +35,7 @@ def simulate(pred: Predictor, text: str, learn: bool = True, rows: list | None =
         return simulate_noisy(pred, text, noise, noise_seed, learn, rows, times)
     shown = accepted = wrong = saved = wrong_form = 0
     live = 0.0   # ожидаемая экономия с живой принимаемостью (accept.py): потолок saved умножается на долю принятых
+    ignored = 0.0  # T-120: ожидаемое число показов, которые не примут (неверные + верные, которые допечатают руками)
     mi = getattr(pred, "min_insert", 3)
     last_wrong = None
     buf = ""
@@ -66,6 +67,7 @@ def simulate(pred: Predictor, text: str, learn: bool = True, rows: list | None =
                 add = s.insert + (" " if s.whole_word and tail == " " else "")
                 saved += len(add) - 1  # минус нажатие Tab
                 live += A.prob(len(s.insert), mi) * (len(add) - 1)
+                ignored += 1 - A.prob(len(s.insert), mi)
                 for ch in add:
                     if ch in SEP and learn:
                         pred.learn_from(buf)
@@ -76,6 +78,7 @@ def simulate(pred: Predictor, text: str, learn: bool = True, rows: list | None =
             if s.insert != last_wrong:
                 wrong += 1
                 shown += 1
+                ignored += 1
                 last_wrong = s.insert
                 if count_form and s.whole_word and _is_form_miss(buf, text, i, s.word):
                     wrong_form += 1
@@ -90,7 +93,7 @@ def simulate(pred: Predictor, text: str, learn: bool = True, rows: list | None =
             buf = (buf + ch)[-400:]
         i += 1
     return {"chars": n, "shown": shown, "accepted": accepted, "wrong": wrong, "saved": saved,
-            "wrong_form": wrong_form, "saved_live": live}
+            "wrong_form": wrong_form, "saved_live": live, "ignored": ignored}
 
 
 _TAIL_WORD = re.compile(r"[^\W\d_]+$")

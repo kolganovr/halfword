@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from halfword import app as A
+from halfword import config as C
 from halfword import overlay as O
 from halfword import winhook as W
 from halfword.model import BaseModel, Predictor, UserModel
@@ -14,12 +15,28 @@ from halfword.stats import Stats
 from halfword.usage import Usage, load
 
 
-def make_app(d: Path):
+def test_cfg(**over):
+    """Настройки как по умолчанию (C.Config), кроме того, что тестам мешает: обучение, чтение поля, «быстрый набор»,
+    чёрный список. Отступления от умолчаний — явно в over."""
+    cfg = C.Config(blacklist=[], learn=False, context_read_chars=0, llm_after_enter=True, fast_typing_ms=0)
+    for k, v in over.items():
+        if not hasattr(cfg, k):
+            raise AttributeError(k)
+        setattr(cfg, k, v)
+    cfg.save = lambda: None  # тесты не пишут config.json
+    return cfg
+
+
+test_cfg.__test__ = False
+
+
+def make_app(d: Path, **over):
     me = A.App.__new__(A.App)
-    me.cfg = SimpleNamespace(blacklist=[], learn=False, context_read_chars=0, llm_after_enter=True,
-                             min_insert_chars=2, fast_typing_ms=0, fast_min_insert=4)  # 0 — без «быстрого набора»
+    me.cfg = test_cfg(**over)
     me.predictor = Predictor(BaseModel.train(["нужно сделать документ сегодня"] * 5), UserModel())
-    me.predictor.max_extra_words = 2  # подсказка из нескольких слов: журнал различает принятое и набранное
+    for k in C.PREDICTOR_KEYS:
+        setattr(me.predictor, k, getattr(me.cfg, k))
+    me.predictor.min_insert = me.cfg.min_insert_chars
     me.stats = Stats(d / "stats.json")
     me.usage = Usage(d / "usage.jsonl")
     me.shared = W.Shared(enabled=True, shown_seq=0)
@@ -51,7 +68,8 @@ class AppUsageTest(unittest.TestCase):
 
     def test_accept_and_typed_by_hand(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(A, "send_text"):
-            me = make_app(Path(d))
+            me = make_app(Path(d), max_extra_words=2)  # подсказка из двух слов: журнал различает принятое и набранное
+            me.predictor.max_extra_words = 2
             me._handle("char", "x")  # фиксирует активное окно, дальше оно не меняется
             me.buf = ""
             self._type(me, "нужно сделать докум")
@@ -166,6 +184,31 @@ class FixSuggestionTest(unittest.TestCase):
         self.assertEqual(calls, [("key", A.VK_BACK)] * len("кротавель") + [("text", "кортавель ")])
         self.assertEqual(self.me.buf, "Скоро кортавель ")
         self.assertIsNone(self.me.suggestion)
+
+    def _accept_with_after(self, typed, after):
+        """Набрать typed, принять подсказку; в поле за курсором стоит after (None — поле текст не отдаёт)."""
+        self.me.caret = SimpleNamespace(is_password=lambda h: False, text_before_caret=lambda n: "",
+                                        locate=lambda h: (100, 100, 20, "test"), text_after_caret=lambda n: after)
+        with mock.patch.object(A, "send_text") as st, mock.patch.object(A, "send_key"):
+            self._type(typed)
+            self.me._handle("accept")
+        return st.call_args[0][0]
+
+    def test_no_double_space_when_editing_mid_sentence(self):
+        self.assertEqual(self._accept_with_after("Скоро кротавель", " весной"), "кортавель")
+        self.assertEqual(self.me.buf, "Скоро кортавель")
+
+    def test_no_space_before_punctuation(self):
+        for after in (",", ".", "!", "?", ":", ";", ")", "»", "\"", "-", "…", "\n", "\t"):
+            with self.subTest(after=after):
+                self.me._reset_buf()
+                self.assertEqual(self._accept_with_after("Скоро кротавель", after + " дальше"), "кортавель")
+
+    def test_space_kept_at_end_or_before_word(self):
+        for after in ("", None, "\xa0", "весной", "(", "«"):
+            with self.subTest(after=after):
+                self.me._reset_buf()
+                self.assertEqual(self._accept_with_after("Скоро кротавель", after), "кортавель ")
 
     def test_case_follows_typed(self):
         with mock.patch.object(A, "send_text") as st, mock.patch.object(A, "send_key"):

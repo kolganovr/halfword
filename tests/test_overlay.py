@@ -43,7 +43,7 @@ class ThemeTest(unittest.TestCase):
 
 
 class NeedsUpdateTest(unittest.TestCase):
-    S = ("текст", "Tab", False, 16, 100, 200, "light")
+    S = ("текст", "Tab", False, 16, 100, 200, "light", "")  # как state в Overlay.show: последним набранное начало
 
     def test_hidden_always_updates(self):
         self.assertTrue(O.needs_update(self.S, self.S, visible=False))
@@ -53,13 +53,9 @@ class NeedsUpdateTest(unittest.TestCase):
         self.assertFalse(O.needs_update(self.S, tuple(self.S), visible=True))
 
     def test_any_field_change_updates(self):
-        for i, v in enumerate(["другой", "Tab ✦", True, 20, 101, 201, "dark"]):
+        for i, v in enumerate(["другой", "Tab ✦", True, 20, 101, 201, "dark", "до"]):
             new = self.S[:i] + (v,) + self.S[i + 1:]
             self.assertTrue(O.needs_update(self.S, new, visible=True), i)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class SplitLeadTest(unittest.TestCase):
@@ -72,3 +68,7 @@ class SplitLeadTest(unittest.TestCase):
 
     def test_accent_is_brand_amber(self):
         self.assertEqual(O.DARK["accent"].lower(), "#e8a23a")
+
+
+if __name__ == "__main__":
+    unittest.main()

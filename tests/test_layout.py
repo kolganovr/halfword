@@ -175,10 +175,11 @@ class DictionaryPropertiesTest(unittest.TestCase):
     """Для топ-5000 слов словарей (длина ≥3): в своей раскладке молчим, в чужой — исправляем в это же слово."""
 
     TOP = 5000
-    # доля верных исправлений в чужой раскладке на момент написания: ru 99.82%, en 99.70%; граница — с запасом 0.5 п.п.
+    # доля верных исправлений в чужой раскладке: при написании ru 99.82%, en 99.70%; замер 06.12 ru 99.34%, en 98.74%
+    # (плата за D-064/D-065), приняты как норма (D-066); граница — замер минус 0.3 п.п.
     # английские 3–4 буквы в русской раскладке («her» = «рук») в одиночку неоднозначны —
     # исправляются только рядом с уверенным соседом
-    FOREIGN_MIN = {"ru": 0.993, "en": 0.98}
+    FOREIGN_MIN = {"ru": 0.990, "en": 0.984}
 
     @classmethod
     def setUpClass(cls):
@@ -473,7 +474,7 @@ class TechTokenTest(unittest.TestCase):
         for s in ("залил на GitHub ", "купил iPhone ", "налей 4л ", "стоит 100р ", "ждал 12ч ", "квартира 40 м2 ",
                   "зайди в ВКонтакте ", "летим в Улан-Удэ ", "самолёт ТУ-154 ", "открыл ИП-1 ", "у нас ООО ",
                   "пункт Ч1 ", "см. Р2 "):
-            self.assertIsNone(self.fixed(s), s)
+            self.assertIsNone(self.det.detect(s), s)  # ни автозамены, ни плашки ⇄
 
     def test_slang_before_chain(self):
         self.assertEqual(self.fixed("v,? gjpdjybv "), "мб, позвоним ")
@@ -490,8 +491,8 @@ class TechTokenTest(unittest.TestCase):
         self.assertEqual(self.fixed("of ghble? "), "ща приду, ")
         f = self.det.detect("of собака ")  # неоднозначно (английское «of» или «ща»): подсказка, не автозамена
         self.assertEqual((f.insert, f.auto), ("ща собака ", False))
-        self.assertIsNone(self.fixed("of course "))
-        self.assertIsNone(self.fixed("the slang of собака "))  # не в начале строки и не после русского слова
+        self.assertIsNone(self.det.detect("of course "))
+        self.assertIsNone(self.det.detect("the slang of собака "))  # не в начале строки и не после русского слова
 
 
 class TypingScenariosTest(unittest.TestCase):
@@ -509,6 +510,25 @@ class TypingScenariosTest(unittest.TestCase):
         r = E.run(E.make_generated(mixed_messages(1), 1), det)
         self.assertEqual(r["clean_spoiled"], 0)
         self.assertGreaterEqual(r["errors_fixed"], 0.88)
+
+
+
+class LabelLetterTest(unittest.TestCase):
+    """T-141: «на D b dct» — заглавная латинская буква посреди русской фразы остаётся, цепочка за ней переводится."""
+
+    def check(self, text, insert):
+        f = shared().detect(text)
+        self.assertIsNotNone(f, text)
+        self.assertEqual(f.insert, insert)
+
+    def test_drive_letter_kept(self):
+        self.check("отчёт сохранил на D b dct hf,jnftn ", "и все работает ")
+        self.check("на диске C gjcvjnhb ", "посмотри ")
+        self.check("план B yt hf,jnftn ", "не работает ")
+
+    def test_line_and_sentence_start_still_converted(self):
+        self.check("D b dct hf,jnftn ", "В и все работает ")
+        self.check("готово. D xtv ltkj ", "В чем дело ")
 
 
 if __name__ == "__main__":

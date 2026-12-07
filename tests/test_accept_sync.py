@@ -38,6 +38,41 @@ class FieldAgreesTest(unittest.TestCase):
         self.assertFalse(A.field_agrees("ащк ", "for ", 12))   # большое отставание (терминал) не делает их «согласными»
         self.assertTrue(A.field_agrees("❯ gj halfwor", "❯ gj ha", 12))  # терминал отстал на 5 символов
 
+    def test_field_ahead_of_buffer(self):
+        # терминал уже нарисовал нажатие, событие ещё в очереди: не расхождение
+        self.assertTrue(A.field_agrees("❯ nfr у меня во", "❯ nfr у меня воп", 12, ahead=12))
+        self.assertTrue(A.field_agrees("❯ djghjc", "❯ djghjc gj", 12, ahead=12))
+        self.assertFalse(A.field_agrees("❯ djghjc", "❯ djghjc gj", 12))  # без ahead как раньше
+        self.assertFalse(A.field_agrees("ащк ", "for d", 12, ahead=12))  # другая раскладка остаётся расхождением
+
+    def test_field_agrees_multiline_terminal(self):
+        # T-131: многострочный ввод Claude Code — строки добиты пробелами, следующие с отступом 2, поле отстаёт на 2
+        pad = " " * 40
+        self.assertTrue(A.field_agrees("first line\nsecond line\n\nдув", pad + "\n  second line" + pad + "\n" + pad + "\n  д", 12))
+        self.assertTrue(A.field_agrees("one\nдув", "❯ one" + pad + "\n  дув"))
+        self.assertFalse(A.field_agrees("one\nдув", "❯ one" + pad + "\n  led", 12))  # другое слово остаётся расхождением
+
+    def test_field_agrees_soft_wrap(self):
+        # T-141: длинная строка ввода Claude Code переносится по словам, пробел в поле становится переводом строки
+        pad = " " * 30
+        buf = "отчёт сохранил на D b dct hf,jnbdf"
+        self.assertTrue(A.field_agrees(buf, "❯ отчёт сохранил" + pad + "\n  на D b dct hf,jnbdf", 12, ahead=12))
+        self.assertTrue(A.field_agrees(buf, "❯ отчёт сохранил" + pad + "\n  на D b dct hf,jnb", 12, ahead=12))
+        self.assertTrue(A.field_agrees(buf[:-2], "❯ отчёт сохранил" + pad + "\n  на D b dct hf,jnbdf", 12, ahead=12))
+        self.assertFalse(A.field_agrees(buf, "❯ отчёт сохранил" + pad + "\n  на D b dct hf,jnbtn", 12, ahead=12))
+
+    def test_sync_keeps_buffer_on_soft_wrap(self):
+        me = make_app(Path(tempfile.mkdtemp()))
+        me._handle("char", "x")
+        me._reset_buf("отчёт сохранил на D b dct hf,jnbdf")
+        me.pending_reload = False
+        me.exe = "windowsterminal.exe"
+        me.caret.text_before_caret = lambda n=0: "❯ отчёт сохранил" + " " * 30 + "\n  на D b dct hf,jnb"
+        for _ in range(A.SYNC_GIVE_UP + 1):
+            me._sync_field()
+        self.assertEqual(me.buf, "отчёт сохранил на D b dct hf,jnbdf")
+        self.assertTrue(me.sync_ok)
+
 
 class AppFixesTest(unittest.TestCase):
     def setUp(self):
@@ -69,6 +104,16 @@ class AppFixesTest(unittest.TestCase):
             me._handle("char", ch)
         me._sync_field()
         self.assertEqual(me.buf, "for ")
+
+    def test_sync_with_field_ahead_does_not_double_letters(self):
+        me = self.me
+        for ch in "у меня во":
+            me._handle("char", ch)
+        me.exe = "windowsterminal.exe"
+        me.caret = SimpleNamespace(is_password=lambda h: False, text_before_caret=lambda n: "у меня воп")
+        me._sync_field()
+        me._handle("char", "п")  # событие, которое поле уже показало
+        self.assertEqual(me.buf, "у меня воп")
 
     def test_reload_after_click_takes_field_and_lagging_char(self):
         me = self.me
@@ -136,6 +181,35 @@ class AppFixesTest(unittest.TestCase):
             me._handle("accept_word")  # Ctrl+→: «и» без пробела после
         me._handle("char", " ")
         self.assertEqual(learned, ["Сделай документы и"])  # один раз, когда поставил пробел
+
+
+    def _accept_then(self, steps):
+        me = self.me
+        me.cfg.learn = True
+        log = []
+        me.predictor = SimpleNamespace(
+            learn_from=lambda t: log.append(("learn", t.split()[-1])) or ("a", "b", t.split()[-1]),
+            suggest=lambda *a, **k: None,
+            user=SimpleNamespace(unlearn=lambda c2, c1, w: log.append(("unlearn", w))))
+        me._append("у слова оконч")
+        me.suggestion = Suggestion("ания", "окончания", .9, "tri", whole_word=True)
+        with mock.patch.object(A, "send_text"), mock.patch.object(A, "send_key"):
+            me._handle("accept")
+            for s in steps:
+                me._handle(*s)
+        return log
+
+    def test_accepted_form_fixed_by_backspace_is_unlearned(self):
+        log = self._accept_then([("bs",), ("bs",), ("char", "е"), ("char", " ")])
+        self.assertEqual(log, [("learn", "окончания"), ("unlearn", "окончания"), ("learn", "окончание")])
+
+    def test_accepted_word_erased_by_ctrl_backspace_is_unlearned(self):
+        log = self._accept_then([("reset", "ctrl-bs")])
+        self.assertEqual(log, [("learn", "окончания"), ("unlearn", "окончания")])
+
+    def test_ctrl_backspace_later_keeps_learned_word(self):
+        log = self._accept_then([("char", "н"), ("char", "е"), ("reset", "ctrl-bs")])
+        self.assertEqual(log, [("learn", "окончания")])  # стёрто уже следующее слово
 
 
 class HeldKeysTest(unittest.TestCase):

@@ -193,7 +193,7 @@ class Params:
     strip_penalty: float = 1.5  # за каждый , . ; ' [ ] вокруг «английского» слова, кроме точки/запятой в конце
     ru2en_short_letters: int = 4 # и короткое слово — только в частое английское с большим перевесом
     ru2en_short_z: float = 3.5
-    ru2en_short_margin: float = 5.0
+    ru2en_short_margin: float = 4.5  # 5.0 не пускало «ефи» → tab (перевес 4.52), стенд 4.5: ложных не больше (T-132)
     ru2en_extra: float = 1.0  # русский текст основной: в английский переводить с бо́льшим перевесом
     ctx_bonus: float = 0.5      # перед цепочкой слова языка перевода
     # язык сообщения: цепочка только из «сомнительных» слов (короткие «yf», «c») переводится, если до неё в строке
@@ -600,6 +600,14 @@ class LayoutDetector:
                 and term.to_cyr is not None and term.to_cyr != t.to_cyr and term.status == "right"
                 and term.letters >= 2)
 
+    def _label_letter(self, text: str, t: _Tok) -> bool:
+        """«на D», «диск C», «план B»: одна заглавная латинская буква посреди русской фразы — обозначение
+        (диск, вариант), а не «В», «С», «И». В начале строки и предложения переводим как раньше (T-141)."""
+        if not t.to_cyr or t.letters != 1 or not t.core.isupper() or self._line_start(text, t):
+            return False
+        before = text[:t.start].rstrip()
+        return bool(before) and before[-1] not in ".!?…" and bool(re.search(f"[{CYR}]", before[-12:]))
+
     def _line_start(self, text: str, t: _Tok) -> bool:
         line_start = max(text.rfind("\n", 0, t.start), text.rfind("\r", 0, t.start)) + 1
         return not text[line_start:t.start].strip()
@@ -649,7 +657,7 @@ class LayoutDetector:
         k = i
         # кириллицу — только не слово своего языка: «ща ghble» — это «ща» и забытая раскладка, а не «of»
         while k > 0 and toks[k - 1].to_cyr is not None and toks[k - 1].to_cyr != fix.to_cyr \
-                and self._is_short(toks[k - 1]) and (toks[k - 1].to_cyr or toks[k - 1].own_z < self.p.short_cyr_own):
+                and self._is_short(toks[k - 1]) and not self._label_letter(text, toks[k - 1]) and (toks[k - 1].to_cyr or toks[k - 1].own_z < self.p.short_cyr_own):
             k -= 1  # «z d сдщгв» → «я в cloud»: подряд несколько коротких
         if k == i:
             return fix
@@ -670,6 +678,8 @@ class LayoutDetector:
     def _closed_chain(self, text: str, toks: list[_Tok]) -> LayoutFix | None:
         p = self.p
         chain = self._chain(toks)
+        while chain and self._label_letter(text, chain[0]):
+            chain.pop(0)
         if not chain:
             return None
         total = sum(t.margin for t in chain)
@@ -715,7 +725,7 @@ class LayoutDetector:
             return chain
         extra, gap = [], 0
         for t in reversed(toks[:i]):
-            if t.to_cyr != chain[0].to_cyr:
+            if t.to_cyr != chain[0].to_cyr or self._label_letter(text, t):
                 break
             if t.status == "unsure" and t.letters <= 2 and t.conv_z >= self.p.prior_conv_z and not t.never:
                 extra.append(t)

@@ -429,6 +429,7 @@ class Hook:
 
     def _emit(self, *ev):
         self.seq += 1
+        self.emit_t, self.emit_seq = time.perf_counter(), self.seq  # T-120: задержка нажатие -> плашка
         self.events.put((self.seq,) + ev)
 
     # --- Ctrl на время вставки по Ctrl+→ ---
