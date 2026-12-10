@@ -1,4 +1,4 @@
-"""Золотой тест: ускорения suggest не меняют подсказки. Эталон снят до ускорений на выдуманном корпусе.
+"""Золотой тест: ускорения suggest не меняют подсказки. Эталон снят до ускорений на выдуманном корпусе (шаблоны).
 
 Переснять эталон (только если подсказки меняются намеренно): python -X utf8 -m tests.test_golden --write
 """
@@ -30,7 +30,7 @@ def cases(overrides: dict | None = None) -> list:
     """2000+ позиций: дописывание, следующее слово, основа; личный словарь растёт по ходу, есть запрет и кэш поля.
     overrides None — настройки первого эталона (OLD), {} — умолчания Config без сети (FIXTURE_NOW)."""
     cfg = bench._load_cfg(synthetic=True)
-    train, tests, _meta = bench.load_corpora(cfg, None, synthetic=True)
+    train, tests, _meta = bench.load_corpora(cfg, None, synthetic="template")
     base = BaseModel.train(train)
     p = bench.make_predictor(base, cfg, OLD if overrides is None else overrides)  # настройки эталона (основа и след. слово — до T-115) (min_insert 2 — до D-046; словарь — после)
     rng = random.Random(7)
