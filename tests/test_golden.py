@@ -23,7 +23,7 @@ def _made_up_words(rng: random.Random, n: int) -> list[str]:
 
 
 OLD = {"min_conf_word": 0.35, "short_penalty": 0.07, "max_extra_words": 2, "min_insert": 2, "lex_weight": 0.0,
-       "stem_cover": 0.6, "min_conf_next": 0.4, "rerank": None}
+       "stem_cover": 0.6, "min_conf_next": 0.4, "rerank": None, "ev_prior": 0.0}
 
 
 def cases(overrides: dict | None = None) -> list:

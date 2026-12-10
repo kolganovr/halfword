@@ -371,6 +371,7 @@ class App:
         pub.min_support = cfg.pub_min_support
         pub.short_penalty, pub.min_insert, pub.next_min_tri = p.short_penalty, p.min_insert, p.next_min_tri
         pub.doc_weight, pub.banned = p.doc_weight, p.banned
+        pub.ev_prior = p.ev_prior  # T-121: поправка на малую массу под префиксом — и у общей модели
 
     def _sync_pub(self):
         """Включить, выключить или сменить общую модель по настройкам; файл читается в потоке."""

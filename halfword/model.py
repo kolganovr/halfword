@@ -359,6 +359,8 @@ class Predictor:
         self.short_penalty = 0.02     # +к порогу за каждый символ префикса короче 4
         self.levels_off = ()          # T-146: уровни своей модели, которые не показывать (uni, fix, lex)
         self.tri_min_conf = 0.0       # T-146: порог для уровня tri своей модели
+        self._last_m1 = 0.0
+        self.ev_prior = 20.0          # T-121, D-072: уверенность tri/uni × m/(m+ev_prior), m — масса слов под префиксом; 0 — выкл
         self.typo_penalty = 1.0       # дополнение при одной ошибке в префиксе: множитель вероятности; 0 — выключено
         self.typo_min_prefix = 3      # исправлять префикс не короче стольких букв
         self.typo_min_conf = 0.6      # порог показа исправления (выше обычного)
@@ -386,6 +388,7 @@ class Predictor:
         self.lex_weight = 1.0         # множитель уверенности словаря
         self.lex_min_prefix = 3       # дописывать начало не короче стольких букв
         self.lex_min_conf = 0.5       # порог показа (после множителя)
+        self.lex_max_conf = 0.9       # T-121, D-072: доля выше — под началом одно слово словаря, чаще пишут не слово (код, имя); 1.0 — выкл
         self.lex_unknown_only = False  # только если ни одно слово своей модели не начинается так
         self.lex_before_pub = False   # спрашивать словарь раньше общей модели
         self.lex_stem = True          # нет явного лидера — дописать общую основу частых слов (библ → библиотек)
@@ -591,6 +594,7 @@ class Predictor:
                     break
                 need *= 2
         btop = set(btop)
+        self._last_m1 = m1  # T-121: масса под префиксом — для поправки уверенности в _complete
         l2, l3 = self._lambdas(m2, len(g2), m3, len(g3))
         dw = self.doc_weight
         items = []
@@ -827,6 +831,8 @@ class Predictor:
             return None
         w, share = got[0]
         conf = share * self.lex_weight
+        if share > self.lex_max_conf:
+            return None
         if conf >= self.lex_min_conf:
             if len(w) - len(low) < max(1, self.min_insert):
                 return None
@@ -900,6 +906,9 @@ class Predictor:
             if (pr < self.min_conf_next or sup[w] < self.min_support or sup3[w] < self.next_min_tri
                     or w == NUM):
                 return None
+        if prefix and self.ev_prior > 0:
+            # T-121: под префиксом мало известных слов — вероятно, пишут незнакомое (при 0.9+ было 10% верных)
+            pr *= self._last_m1 / (self._last_m1 + self.ev_prior)
         if prefix:
             # короткий префикс — нужна большая уверенность
             need = self.min_conf_word + max(0, 4 - len(prefix)) * self.short_penalty
@@ -930,6 +939,10 @@ class Predictor:
         if len(stem) - len(low) < max(2, self.min_insert):
             return None
         stem = match_case(stem, prefix, sent_start)
+        if self.ev_prior > 0:
+            # T-121: редкое слово, не прошедшее порог целиком, показывается началом (без пробела: подойдёт и другая
+            # форма), но уверенность честная — с той же поправкой на массу под префиксом
+            cover *= self._last_m1 / (self._last_m1 + self.ev_prior)
         return Suggestion(insert=stem[len(prefix):], word=stem, confidence=cover,
                           level="stem", whole_word=False)
 

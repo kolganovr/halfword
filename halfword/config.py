@@ -14,7 +14,7 @@ STATS_FILE = DATA_DIR / "stats.json"
 USAGE_FILE = DATA_DIR / "usage.jsonl"  # журнал подсказок без текста
 LAYOUT_STATE_FILE = DATA_DIR / "layout_state.json"  # сколько раз отменяли исправление раскладки для слова
 PREDICTOR_KEYS = ("min_conf_word", "min_conf_next", "min_support", "short_penalty", "max_extra_words", "min_conf_extra",
-                  "levels_off", "tri_min_conf")
+                  "levels_off", "tri_min_conf", "ev_prior")
 
 
 TEXTS_DIR = DATA_DIR / "texts"          # сюда можно просто положить свои .txt и .md
@@ -97,6 +97,7 @@ class Config:
     # T-146: слабая своя модель (мало набрано) — шумные уровни выключить: uni (по одному слову), fix (опечатка), lex (словарь)
     levels_off: list[str] = field(default_factory=list)
     tri_min_conf: float = 0.0       # T-146: подсказка своей модели по двум словам (tri) — не ниже этой уверенности
+    ev_prior: float = 20.0          # T-121, D-072: уверенность дописывания × m/(m+20), m — сколько раз встречались слова с этим началом
     # Telegram в базовой модели (подбор — halfword.evaluate_tg): свежие сообщения весомее старых
     tg_half_life_years: float = 2.0  # вес вдвое меньше на каждые 2 года назад (0 — без затухания)
     tg_weight: float = 4.0           # множитель к весу сообщения против строки заметок

@@ -11,6 +11,7 @@ class ModelTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.p = Predictor(BaseModel.train(CORPUS), UserModel())
+        cls.p.ev_prior = 0.0  # игрушечный корпус: под префиксом единицы слов, поправка T-121 (ev_prior) погасила бы проверяемое
 
     def test_parse_context(self):
         self.assertEqual(parse_context("Привет, как де"), ("привет", "как", "де", False, False))

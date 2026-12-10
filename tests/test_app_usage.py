@@ -33,6 +33,8 @@ test_cfg.__test__ = False
 def make_app(d: Path, **over):
     me = A.App.__new__(A.App)
     me.cfg = test_cfg(**over)
+    if "ev_prior" not in over:
+        me.cfg.ev_prior = 0.0  # игрушечный корпус: под префиксом единицы слов, поправка T-121 (ev_prior) погасила бы проверяемое
     me.predictor = Predictor(BaseModel.train(["нужно сделать документ сегодня"] * 5), UserModel())
     for k in C.PREDICTOR_KEYS:
         setattr(me.predictor, k, getattr(me.cfg, k))

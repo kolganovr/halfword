@@ -233,6 +233,7 @@ def make_predictor(base: BaseModel, cfg, overrides: dict | None = None) -> Predi
         q.min_conf_word, q.min_conf_next, q.min_support = cfg.pub_min_conf_word, cfg.pub_min_conf_next, cfg.pub_min_support
         q.short_penalty, q.min_insert, q.next_min_tri = p.short_penalty, p.min_insert, p.next_min_tri
         q.doc_weight, q.banned = p.doc_weight, p.banned
+        q.ev_prior = p.ev_prior  # T-121: как в app._apply_pub_cfg
         q.stem_cover = PUB_STEM_COVER
         for k, v in (overrides or {}).items():
             if k.startswith("pub."):

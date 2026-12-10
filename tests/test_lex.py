@@ -14,6 +14,7 @@ EN = {"understand": 5.0, "under": 5.5, "underground": 3.5, "brought": 4.5, "brow
 def make(**kw):
     p = Predictor(BaseModel.train(OWN), UserModel())
     p.lexicons = (Lexicon(RU), Lexicon(EN))
+    p.ev_prior, p.lex_max_conf = 0.0, 1.0  # игрушечные словари и корпус: одно слово под началом — норма, поправки T-121 погасили бы проверяемое
     p.lex_weight, p.lex_min_conf, p.lex_stem = 1.0, 0.3, False
     for k, v in kw.items():
         setattr(p, k, v)
@@ -64,6 +65,7 @@ class LexLevelTest(unittest.TestCase):
     def test_yo_from_own_texts(self):
         p = Predictor(BaseModel.train(["Ещё раз и ещё раз. Ещё немного."] * 3), UserModel())
         p.lexicons = (Lexicon(RU), Lexicon(EN))
+        p.ev_prior, p.lex_max_conf = 0.0, 1.0  # игрушечные словари и корпус: одно слово под началом — норма, поправки T-121 погасили бы проверяемое
         p.lex_weight, p.lex_min_conf, p.lex_min_prefix, p.lex_stem = 1.0, 0.3, 2, False
         p.min_conf_word, p.min_insert = 2.0, 1  # своя модель молчит
         self.assertEqual(p.suggest("и ещ").word, "ещё")
@@ -81,6 +83,7 @@ class LexLevelTest(unittest.TestCase):
     def test_after_pub(self):
         p = make()
         p.pub = Predictor(BaseModel.train(["Новый документооборот. Новый документооборот."] * 4), p.user)
+        p.pub.ev_prior = 0.0  # игрушечные словари и корпус: одно слово под началом — норма, поправки T-121 погасили бы проверяемое
         self.assertEqual(p.suggest("новый докум").level, "pub")
         p.lex_before_pub = True
         self.assertEqual(p.suggest("новый докум").level, "lex")

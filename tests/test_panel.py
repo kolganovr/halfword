@@ -23,13 +23,19 @@ CORPUS = ["Привет, как дела? Привет, как дела у те�
           "Документ готов. Документы на визу. Документов много. Документа нет."] * 3
 
 
+def _toy_predictor():
+    p = Predictor(BaseModel.train(CORPUS), UserModel())
+    p.ev_prior = 0.0  # игрушечный корпус: под префиксом единицы слов, поправка T-121 (ev_prior) погасила бы проверяемое
+    return p
+
+
 def make_app(d: Path):
     cfg = C.Config()
     cfg.panel_port = 0
     cfg.snippets = {}
     cfg.banned_words = []
     me = SimpleNamespace(
-        cfg=cfg, predictor=Predictor(BaseModel.train(CORPUS), UserModel()),
+        cfg=cfg, predictor=_toy_predictor(),
         stats=Stats(d / "stats.json"), usage=Usage(d / "usage.jsonl"),
         shared=SimpleNamespace(enabled=True, accept_right=False),
         llm=SimpleNamespace(ready=False, configured={}), cmds=queue.Queue(),
