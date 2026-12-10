@@ -230,11 +230,22 @@ class FixSuggestionTest(unittest.TestCase):
 
     def test_unaccepted_fix_does_not_become_diverged_noise(self):
         self._type("Скоро кротавель")
-        self._type(" и")  # исправление не приняли, слово закончили
+        self._type(" и")  # исправление не приняли, слово закончили с опечаткой
         self.me._handle("reset", "mouse")
         self.me.usage.flush()
         rows = load(Path(self.tmp.name) / "usage.jsonl")
-        self.assertEqual([r["out"] for r in rows if r.get("lvl") == "fix"], ["lost"])
+        self.assertEqual([(r["out"], r.get("miss")) for r in rows if r.get("lvl") == "fix"], [("diverged", "word")])
+
+    def test_fix_typed_by_hand_through_app(self):
+        """T-149: стёр опечатку и дописал слово как в исправлении — исход typed."""
+        self._type("Скоро кротавель")
+        for _ in range(len("ротавель")):
+            self.me._handle("bs")
+        self._type("ортавель ")
+        self.me._handle("reset", "mouse")
+        self.me.usage.flush()
+        rows = load(Path(self.tmp.name) / "usage.jsonl")
+        self.assertEqual([r["out"] for r in rows if r.get("lvl") == "fix"], ["typed"])
 
     def test_fast_typing_filter_uses_whole_word(self):
         me = self.me

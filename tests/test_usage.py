@@ -178,5 +178,109 @@ class EpisodeTest(unittest.TestCase):
             self.assertIn("форма слова", text)
 
 
+class TypoFixOutcomeTest(unittest.TestCase):
+    """T-149: исправление опечатки (lvl fix) сверяется по слову целиком, когда его закончат разделителем."""
+
+    def fix_rows(self, u):
+        return [r for r in u.rows if r.get("lvl") == "fix"]
+
+    def test_typed_after_manual_correction(self):
+        u = tracker()
+        u.shown("Скоро крот", "кортавель", "fix", "x.exe", conf=0.91)
+        for _ in range(3):
+            u.bs()  # → «к»
+        u.shown("Скоро к", "как", "tri", "x.exe", conf=0.5)  # другая подсказка не закрывает исправление
+        type_(u, "ортавель ")
+        r = self.fix_rows(u)[0]
+        self.assertEqual((r["out"], r["match"], r["conf"], r["plen"]), ("typed", 9, 0.91, 4))
+        self.assertNotIn("miss", r)
+
+    def test_diverged_when_typo_kept(self):
+        u = tracker()
+        u.shown("Скоро кро", "кортавель", "fix", "x.exe", conf=0.7)
+        u.char("т")
+        u.shown("Скоро крот", "кортавель", "fix", "x.exe", conf=0.7)  # то же исправление: один показ
+        type_(u, "авель.")
+        rows = self.fix_rows(u)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["out"], rows[0]["miss"], rows[0]["match"]), ("diverged", "word", 1))
+
+    def test_diverged_other_form(self):
+        u = tracker()
+        u.shown("Скоро кортв", "кортавель", "fix", "x.exe", conf=0.8)
+        for _ in range(1):
+            u.bs()
+        type_(u, "авели\n")
+        r = self.fix_rows(u)[0]
+        self.assertEqual((r["out"], r["miss"]), ("diverged", "form"))
+
+    def test_case_ignored(self):
+        u = tracker()
+        u.shown("кротав", "кортавель", "fix", "x.exe", conf=0.8)
+        for _ in range(6):
+            u.bs()
+        type_(u, "Кортавель ")
+        self.assertEqual(self.fix_rows(u)[0]["out"], "typed")
+
+    def test_short_word(self):
+        u = tracker()
+        u.shown("Скоро крот", "кортавель", "fix", "x.exe", conf=0.8)
+        for _ in range(3):
+            u.bs()
+        type_(u, "орт ")  # дописал только начало исправления
+        r = self.fix_rows(u)[0]
+        self.assertEqual((r["out"], r["miss"]), ("diverged", "short"))
+
+    def test_erased_whole_word_and_more(self):
+        u = tracker()
+        u.shown("Скоро кр", "кортавель", "fix", "x.exe", conf=0.8)
+        for _ in range(3):
+            u.bs()
+        self.assertEqual(self.fix_rows(u)[0]["out"], "erased")
+
+    def test_completed_by_other_suggestion(self):
+        u = tracker()
+        u.shown("Скоро крот", "кортавель", "fix", "x.exe", conf=0.8)
+        for _ in range(3):
+            u.bs()
+        type_(u, "орт")
+        u.shown("Скоро корт", "авель", "tri", "x.exe", conf=0.8)
+        u.accept("авель ")
+        self.assertEqual(self.fix_rows(u)[0]["out"], "typed")
+
+    def test_accepted_fix_unchanged(self):
+        u = tracker()
+        u.shown("Скоро кротавел", "кортавель", "fix", "x.exe", conf=0.8)
+        u.accept("кортавель ")
+        u.reset("mouse")
+        r = self.fix_rows(u)[0]
+        self.assertEqual((r["out"], r["fix"]), ("accepted", "kept"))
+
+    def test_reset_is_lost(self):
+        u = tracker()
+        u.shown("Скоро крот", "кортавель", "fix", "x.exe", conf=0.8)
+        u.char("а")
+        u.reset("mouse")
+        self.assertEqual(self.fix_rows(u)[0]["out"], "lost")
+
+    def test_ngram_rows_unchanged_by_open_fix(self):
+        """Открытое исправление не мешает n-граммам: их исходы и вытеснение как раньше."""
+        u = tracker()
+        u.shown("Скоро крот", "кортавель", "fix", "x.exe", conf=0.8)
+        for ins in ["ик", "ок", "ук", "ек", "як"][:U.MAX_OPEN + 1]:
+            u.shown("Скоро крот", ins, "tri", "x.exe", conf=0.8)  # разные n-граммы, не продолжение
+        self.assertEqual(len([r for r in u.rows if r["lvl"] == "tri"]), 1)  # вытеснена самая старая
+        self.assertEqual(self.fix_rows(u), [])  # исправление ещё ждёт конца слова
+        type_(u, " ")
+        self.assertEqual(self.fix_rows(u)[0]["out"], "diverged")
+
+    def test_word_text_not_in_row(self):
+        u = tracker()
+        u.shown("Скоро крот", "кортавель", "fix", "x.exe", conf=0.8)
+        type_(u, "авель ")
+        r = self.fix_rows(u)[0]
+        self.assertFalse(any("крот" in str(v) for v in r.values()))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,10 @@
   typed     — напечатал её целиком руками (не заметил или не стал принимать);
   diverged  — начал печатать другое (match — сколько символов до этого совпало);
   erased    — стёр текст перед подсказкой;  dismissed — Esc;  lost — клик, стрелки, смена окна.
+Исправление опечатки (lvl = "fix": стереть набранное начало слова и вставить слово целиком) сверяется по слову
+целиком, когда его закончили разделителем: typed — слово дописано (руками или другой подсказкой) ровно как
+в исправлении, без учёта регистра; diverged — иначе (match — сколько букв слова совпало, miss — чем отличалось);
+erased — стёр всё слово и дальше. Слово держим только в памяти, в журнал не пишется (T-149).
 Чем отличалось (miss — для diverged/partial, fix_kind — правка после принятия):
   form — то же слово в другой форме (общая основа), word — другое слово, punct — знак препинания,
   case — регистр, short — закончил раньше (точка, Enter, перестал печатать).
@@ -37,6 +41,7 @@ from .model import TRAILING_WORD_RE as PREFIX_RE, WORD_CH
 WORD = re.compile(rf"[{WORD_CH}\-'’]")
 SENT_END = ".!?…"
 MAX_OPEN = 4            # сколько подсказок отслеживать одновременно (n-граммы меняются на каждом нажатии)
+MAX_FIX = 3             # и отдельно исправлений опечатки в одном слове (разные слова-исправления)
 DIVERGE_WAIT = 30       # сколько символов ждать конца слова, в котором разошлись
 FIX_SETTLE = 12         # столько символов после самой глубокой точки правки — правка закончена
 FIX_KEPT = 20           # столько символов дальше без стирания — принятое оставлено как есть
@@ -185,10 +190,11 @@ class Episode:
         self.low = 0               # насколько глубоко стирал в принятое (≤ 0)
         self.fix_t = 0.0
         self.lat = None             # T-120: мс от нажатия до отрисовки первого показа
+        self.w: str | None = None   # T-149, только lvl fix: слово на месте исправления сейчас (в журнал не идёт)
 
     def record(self, now: float) -> dict:
         r = dict(t=int(self.t0), app=self.app, src=self.src, pos=self.pos, words=self.words0,
-                 chars=len(self.full), out=self.out, match=_common(self.full, self.typed),
+                 chars=len(self.full), out=self.out, match=self._match(),
                  acc=self.acc, keys=self.keys, vis=int((now - self.t0) * 1000), gap=self.gap, idle=self.idle)
         if self.src0 != self.src:
             r["src0"] = self.src0  # сначала показал один источник, продлил другой
@@ -203,6 +209,11 @@ class Episode:
         if self.lat is not None:
             r["lat"] = self.lat
         return r
+
+    def _match(self) -> int:
+        if self.w is not None and self.out in ("typed", "diverged"):
+            return _common(self.full.lower(), self.w.lower())  # исправление: совпавшие буквы слова
+        return _common(self.full, self.typed)
 
 
 class Usage:
@@ -222,14 +233,13 @@ class Usage:
     def shown(self, buf: str, insert: str, level: str, app: str, variants: int = 0, conf: float | None = None):
         now = self.clock()
         src = {"llm": "llm", "long": "long"}.get(level, "ngram")
-        for ep in list(self.open):
-            if ep.lvl == "fix" and not (level == "fix" and ep.full == insert):
-                self._close(ep, "lost")  # исправление слова не продлевается: другое слово или другой уровень
         for ep in self.open:
-            if level == "fix" and ep.lvl == "fix":
-                self.cur = ep  # то же исправление пересчитано на следующей букве: один показ
-                self.swap = False
-                return
+            if ep.lvl == "fix":
+                if level == "fix" and ep.full == insert:
+                    self.cur = ep  # то же исправление пересчитано на следующей букве: один показ
+                    self.swap = False
+                    return
+                continue  # исправление не продлевается, но живёт до конца слова (T-149)
             t = ep.typed + insert
             if ep.div is None and (t.startswith(ep.full) or ep.full.startswith(t)):
                 if len(t) > len(ep.full):
@@ -252,10 +262,14 @@ class Usage:
         idle = int((now - self.last_key) * 1000) if self.last_key else 0
         m = PREFIX_RE.search(buf[-40:])
         ep = Episode(insert, src, place(buf), app, now, gap, idle, variants, conf, level, len(m.group(0)) if m else 0)
+        if level == "fix":
+            ep.w = m.group(0) if m else ""
         self.open.append(ep)
         self.cur = ep
-        if len(self.open) > MAX_OPEN:
-            self._close(self.open[0], "lost")
+        for fix in (False, True):  # исправления не вытесняют n-граммы и наоборот
+            g = [e for e in self.open if (e.lvl == "fix") == fix]
+            if len(g) > (MAX_FIX if fix else MAX_OPEN):
+                self._close(g[0], "lost")
 
     def char(self, ch: str):
         self._key()
@@ -267,7 +281,8 @@ class Usage:
         for ep in list(self.open):
             self._step(ep)
             if ep.lvl == "fix":
-                continue  # insert заменяет набранное слово, а не продолжает его: сверять нечего
+                self._fix_word(ep, ch)  # insert заменяет слово целиком: сверяем слово, когда его закончат
+                continue
             ep.typed += ch
             self._check(ep)
         if self.fix:
@@ -280,6 +295,10 @@ class Usage:
         for ep in list(self.open):
             self._step(ep)
             if ep.lvl == "fix":
+                if not ep.w:
+                    self._close(ep, "erased")  # стёр всё слово и дальше
+                else:
+                    ep.w = ep.w[:-1]
                 continue
             if not ep.typed:
                 self._close(ep, "erased")
@@ -303,8 +322,16 @@ class Usage:
         if self.fix:
             self._fix_done(self.fix, None)
         for o in list(self.open):
-            if o is not ep:
-                self._close(o, "lost")
+            if o is ep:
+                continue
+            if o.lvl == "fix" and o.w is not None:
+                for ch in text:  # слово дописали другой подсказкой: сверяем как набранное
+                    if o.out:
+                        break
+                    self._fix_word(o, ch)
+                if not o.out:
+                    continue  # слово ещё не закончено (Ctrl+→ по слову)
+            self._close(o, "lost")
         if not ep:
             return
         self._step(ep)
@@ -421,6 +448,19 @@ class Usage:
         if len(tail) > DIVERGE_WAIT or (len(tail) > 1 and not WORD.match(tail[-1])) or not WORD.match(tail[:1] or " "):
             ep.miss = diff_kind(full, typed)
             self._close(ep, "partial" if ep.acc else "diverged")
+
+    def _fix_word(self, ep: Episode, ch: str):
+        """Исправление опечатки: буква дописывает слово, разделитель его закрывает — сверяем с исправлением."""
+        if WORD.match(ch):
+            ep.w += ch
+            if len(ep.w) <= len(ep.full) + DIVERGE_WAIT:
+                return
+        full = ep.full.strip()
+        if ep.w.lower() == full.lower():
+            self._close(ep, "typed")
+        else:
+            ep.miss = diff_kind(full, ep.w)
+            self._close(ep, "diverged")
 
     def _close(self, ep: Episode, out: str, keep_for_fix: bool = False):
         if ep in self.open:
@@ -552,7 +592,7 @@ def report(rows: list[dict]) -> str:
         if own:
             out.append(_line("своя n-грамма", own))
     # не заметил: напечатал совпадающее руками, пока плашка была видна
-    hand = [r for r in rows if r["out"] in ("typed", "diverged") and r["match"] >= 4]
+    hand = [r for r in rows if r["out"] in ("typed", "diverged") and r["match"] >= 4 and r.get("lvl") != "fix"]
     if hand:
         fast = sum(1 for r in hand if r.get("first", 9999) < 300 and 0 < r.get("gap", 0) < 250)
         out.append(f"\nНапечатал руками то, что было на плашке (≥4 совпавших символа): {len(hand)}; "
@@ -635,7 +675,7 @@ def summary(rows: list[dict]) -> dict:
                for p in ("word", "space", "sent", "line", "punct")
                if len(g := [r for r in rs if r["pos"] == p]) >= 3]
         srcs.append(dict(src=src, name=SRC_NAMES[src], all=_group(rs), pos=pos))
-    hand = [r for r in rows if r["out"] in ("typed", "diverged") and r["match"] >= 4]
+    hand = [r for r in rows if r["out"] in ("typed", "diverged") and r["match"] >= 4 and r.get("lvl") != "fix"]
     fast = sum(1 for r in hand if r.get("first", 9999) < 300 and 0 < r.get("gap", 0) < 250)
     late = [r for r in rows if r["out"] in ("accepted", "partial") and r["match"] - r["acc"] >= 4]
     miss = {}
