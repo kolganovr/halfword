@@ -606,8 +606,13 @@ class App:
             return
         if self.shared.gate_expired:
             return  # сторож гейта уже отпустил набранное после разделителя: стирать вслепую нельзя
+        # отмена считается отказом от слова (две — в исключения) только там, где поле сверяется с набором:
+        # в терминале и при выключенной сверке Backspace после замены ничего не подтверждает (T-105, «сщву» 24.11)
+        trusted = self.sync_ok and self.exe not in TERMINAL_EXES
+
         def arm(prev):  # Backspace, придержанный с пробела, повторится в конце вставки — он уже отмена
-            self.undo = {"fix": fix, "prev": prev or self.pair.hkl(not fix.to_cyr), "end": self._end()}
+            self.undo = {"fix": fix, "prev": prev or self.pair.hkl(not fix.to_cyr), "end": self._end(),
+                         "trusted": trusted}
             self.shared.undo_armed = True
 
         self._apply_layout(fix, "auto", before_insert=arm)
@@ -647,7 +652,10 @@ class App:
         info = layout_info(full.original, full.to_cyr, full.words, self._layout_mode(), "auto")
         self.usage.layout_done("undone", info, self.exe)
         self.stats.layout_fixed(full.erase, len(full.insert), undo=True)
-        self._count_reject(full, info)
+        if u.get("trusted", True):
+            self._count_reject(full, info)
+        else:
+            log.debug("отмена автозамены без сверки поля: в исключения не считаю")
         return True
 
     def _never_words(self, original: str) -> list[str]:

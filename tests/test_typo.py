@@ -130,7 +130,9 @@ class PrefixVariantsTest(unittest.TestCase):
     def test_limit_and_order(self):
         got = typo.prefix_variants("поздравляю", 12)
         self.assertEqual(len(got), 12)
-        self.assertEqual(got[0], "опздравляю")  # перестановки идут первыми
+        w = "поздравляю"
+        swaps = {w[:i] + w[i + 1] + w[i] + w[i + 2:] for i in range(len(w) - 1)} - {w}
+        self.assertEqual(set(got[:len(swaps)]), swaps)   # перестановки соседних букв идут первыми, все
 
 
 if __name__ == "__main__":

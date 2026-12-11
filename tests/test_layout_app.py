@@ -225,6 +225,55 @@ class LayoutAppTest(unittest.TestCase):
         self.type_(" ghbdtn ")               # исключение: больше не исправляется
         self.assertEqual(self.field.text, "ghbdtn ghbdtn ghbdtn ")
 
+    def test_first_backspace_keeps_fix_in_any_case(self):
+        """T-110: Backspace по разделителю после автозамены стирает только его, перевод и раскладка остаются.
+
+        Не только «привет»: цепочка слов, перевод в латиницу, точка вместо пробела."""
+        for typed, hkl, fixed in (("ghbdtn rfr ltkf ", EN, "привет как дела"), ("ащк ", RU, "for"),
+                                  ("ghbdtn. ", EN, "привет."), ("сщву ", RU, "code")):
+            with self.subTest(typed=typed):
+                self.field.text, self.switched, self.hkl = "", [], hkl
+                self.me = self.make("auto")
+                self.type_(typed)
+                self.me._handle("layout_undo")
+                self.assertEqual(self.field.text, fixed)
+                self.assertEqual(self.me.buf, fixed)
+                self.assertEqual(len(self.switched), 1)        # переключили один раз — на язык перевода
+                self.assertEqual(self.hkl, RU if hkl == EN else EN)
+                self.assertEqual(len(self.rows("undone")), 0)
+                self.assertTrue(self.me.shared.undo_armed)     # отмена по слову ещё доступна
+
+    def test_terminal_undo_does_not_go_to_never(self):
+        """T-105, случай 24.11: «сщву» (code) в терминале дважды отменено — в исключения не уходит.
+
+        В терминале поле отстаёт и сверка неточна: Backspace после автозамены не подтверждает, что человек
+        хотел «сщву». Исключение из такой отмены ломало code насовсем, и само, и в цепочке («сщву ьщву»)."""
+        self.exe_name = "windowsterminal.exe"
+        self.me = self.make("auto")
+        self.me.cfg.layout_auto_off = []
+        self.hkl = RU
+        for _ in range(2):
+            self.type_(" сщву ")
+            self.assertTrue(self.field.text.endswith(" code "))
+            self.undo()
+            self.assertTrue(self.field.text.endswith(" сщву"))
+            self.hkl = RU
+        self.assertEqual(self.me.cfg.layout_never, [])
+        self.assertNotIn("сщву", self.det.never)
+        self.assertEqual(len(self.rows("never")), 0)
+        self.assertEqual(len(self.rows("undone")), 2)    # отмены в журнале есть, только без исключения
+        self.type_(" сщву ьщву ")
+        self.assertTrue(self.field.text.endswith(" code mode "), self.field.text)
+
+    def test_undo_without_field_check_does_not_go_to_never(self):
+        """T-105: сверка поля в этом окне выключена (поле не сходится с набором) — отмены тоже не подтверждение."""
+        self.me.sync_ok = False
+        for _ in range(2):
+            self.type_(" ghbdtn ")
+            self.undo()
+        self.assertEqual(self.me.cfg.layout_never, [])
+        self.assertEqual(len(self.rows("never")), 0)
+
     def test_detector_skips_text_before_floor(self):
         self.type_("ghbdtn ")
         self.undo()
@@ -245,9 +294,12 @@ class LayoutAppTest(unittest.TestCase):
         self.me = self.make("suggest")
         self.type_("ghbdtn ")
         self.assertEqual(self.field.text, "ghbdtn ")
-        self.me = self.make("auto")
-        self.me.password = True
-        self.me._handle("char", "x")
+        self.field.text, self.field.ops = "", []
+        self.me = self.make("auto")          # поле пароля: автозамены нет даже на закрытом слове
+        self.me.caret = SimpleNamespace(is_password=lambda h: True, text_before_caret=lambda n: "")
+        self.me.need_check = True
+        self.type_("ghbdtn ")
+        self.assertEqual(self.field.text, "ghbdtn ")
         self.assertEqual(self.field.ops, [])
 
     def test_auto_checks_field_agrees_with_buffer(self):
@@ -536,7 +588,7 @@ class LayoutAppTest(unittest.TestCase):
         self.assertEqual(self.field.ops[-1], ("text", "ghbdtn vbh"))
         self.assertEqual(sum(o[0] == "key" for o in self.field.ops), len("привет мир"))
 
-    def test_hotkey_without_uia_does_not_touch_clipboard(self):
+    def test_hotkey_without_uia_converts_last_word(self):  # буфер обмена программа не использует вовсе
         self.me = self.make("suggest")
         self.me.caret = SimpleNamespace(is_password=lambda h: False, text_before_caret=lambda n: "",
                                         selected_text=lambda n=2000: None)

@@ -138,7 +138,9 @@ class NegativeTest(unittest.TestCase):
         self.assertIsNotNone(self.det.detect("ghbdtn "))
 
     def test_no_second_fix_after_correction(self):
-        self.assertIsNone(self.det.detect("привет как дела "))
+        fixed = self.det.detect("ghbdtn rfr ltkf ")
+        self.assertEqual(fixed.insert, "привет как дела ")
+        self.assertIsNone(self.det.detect(fixed.insert))   # исправленное повторно не исправляется
 
     def test_english_word_with_final_period(self):
         # «.» — клавиша «ю», а «ше» + «ю» = «шею»: точка после английского слова — обычная пунктуация
@@ -505,11 +507,11 @@ class TypingScenariosTest(unittest.TestCase):
         det = LayoutDetector(Lexicon.load("ru"), Lexicon.load("en"))
         r = E.run(E.load_scenarios(), det)
         self.assertEqual(r["clean_spoiled"], 0)
-        self.assertGreaterEqual(r["errors_fixed"], 0.95)
+        self.assertGreaterEqual(r["errors_fixed"], 0.968)   # замер 10.12: 68/70 = 0.971 (минус 0.3 п.п., D-066)
         from halfword.mixed_text import mixed_messages
         r = E.run(E.make_generated(mixed_messages(1), 1), det)
         self.assertEqual(r["clean_spoiled"], 0)
-        self.assertGreaterEqual(r["errors_fixed"], 0.88)
+        self.assertGreaterEqual(r["errors_fixed"], 0.911)   # замер 10.12: 0.914
 
 
 

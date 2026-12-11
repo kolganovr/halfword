@@ -147,7 +147,7 @@ class EpisodeTest(unittest.TestCase):
         u.shown("Ну ", "пошли домой", "long", "x.exe")
         u.accept("пошли домой ")
         for _ in range(3):
-            u.bs()  # «пошли до»
+            u.bs()  # «пошли дом»
         type_(u, "ма и там поужинали ")
         r = u.rows[-1]
         self.assertEqual((r["fix"], r["fix_kind"], r["fix_del"]), ("edit", "form", 3))
@@ -175,7 +175,10 @@ class EpisodeTest(unittest.TestCase):
             self.assertEqual(len(rows), 18)
             text = U.report(rows)
             self.assertIn("пауза ✦✦", text)
-            self.assertIn("форма слова", text)
+            # по источнику: 6 показов, 3 принято («мы», 2 зн × 3), 3 разошлись в форме слова
+            self.assertEqual(text.count("  всего                 6      50%     0%    0%   50%"), 3)
+            self.assertEqual(text.count("форма слова 100%"), 3)
+            self.assertIn("x.exe                  n-граммы 6/3  LLM ✦ 6/3  пауза ✦✦ 6/3", text)
 
 
 class TypoFixOutcomeTest(unittest.TestCase):

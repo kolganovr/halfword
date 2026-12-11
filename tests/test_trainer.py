@@ -88,9 +88,18 @@ class RunTest(TrainerCase):
         self.finished.wait(120)
 
     def test_holdout_excluded_from_training(self):
+        """Слово, которое есть только в отложенных заметках, в модель не попадает; из остальных — попадает."""
         files = T.text_files([self.vault])
         hold = [f for root, f in files if T.is_holdout(f, root, 3)]
         self.assertTrue(0 < len(hold) < len(files))
+        for _root, f in files:
+            word = "квазиэкспонат" if f in hold else "миражный"
+            f.write_text(f.read_text(encoding="utf-8") + f"Тут {word} пример.\n" * 3, encoding="utf-8")
+        self.assertEqual(self.run_and_wait()["type"], "done")
+        from halfword.model import BaseModel
+        base = BaseModel.load(self.base)
+        self.assertGreater(base.uni.get("миражный", 0), 0)
+        self.assertEqual(base.uni.get("квазиэкспонат", 0), 0)
 
 
 class GateTest(TrainerCase):

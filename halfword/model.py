@@ -699,7 +699,8 @@ class Predictor:
         if self.base.uni.get(w, 0) < 5 or (w != conv.lower() and pr < self.min_conf_word):
             return None
         word = match_case(self.surface(w), conv, sent_start)
-        return Suggestion(insert=word, word=word, confidence=pr, level="layout", whole_word=True,
+        # как у детектора (D-067): набранное целиком слово переводим ровно, без пробела; обрывок дописан — с пробелом
+        return Suggestion(insert=word, word=word, confidence=pr, level="layout", whole_word=w != conv.lower(),
                           replace=len(raw))
 
     def bigram_prob(self, a: str, b: str) -> float:

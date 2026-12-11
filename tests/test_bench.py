@@ -58,7 +58,10 @@ class OpenCorpusTest(unittest.TestCase):
     def test_ratchet_runs_on_open_corpus(self):
         train, tests, meta = bench.load_corpora(bench._load_cfg(synthetic=True), None, synthetic=True)
         self.assertEqual(meta["telegram"]["train"] + meta["telegram"]["test"], len(bench.open_messages("chat")))
-        self.assertIn(bench.open_messages("work")[-1][1], tests["claude"] + "\n".join(t for t, _w in train))
+        work = bench.open_messages("work")
+        self.assertEqual(meta["claude"]["train"] + meta["claude"]["test"], len(work))
+        self.assertIn(work[-1][1], tests["claude"])         # граница по времени: последняя фраза в проверке
+        self.assertNotIn(work[-1][1], "\n".join(t for t, _w in train))
 
     def test_two_disjoint_styles_of_real_sentences(self):
         chat, work = bench.open_messages("chat"), bench.open_messages("work")

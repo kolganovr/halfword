@@ -50,7 +50,9 @@ class LayoutTest(unittest.TestCase):
         p = pred(layout_fix=True)
         s = p.suggest("ghbdtn")
         self.assertIsNotNone(s)
-        self.assertEqual((s.insert, s.replace, s.level), ("привет", 6, "layout"))
+        self.assertEqual((s.insert, s.replace, s.level, s.whole_word), ("привет", 6, "layout", False))
+        s = p.suggest("ghbdt")                       # обрывок дописан до слова — с пробелом (D-067)
+        self.assertEqual((s.insert, s.replace, s.whole_word), ("привет", 5, True))
 
     def test_cyrillic_to_latin(self):
         s = pred(layout_fix=True).suggest("ащк")
@@ -131,8 +133,8 @@ class AppGlueTest(unittest.TestCase):
             self.assertEqual(me.suggestion.level, "layout")
             me._handle("accept")
             self.assertEqual(sk.call_count, 6)          # 6 × Backspace
-            st.assert_called_once_with("привет ")
-            self.assertEqual(me.buf, "привет ")
+            st.assert_called_once_with("привет")    # целое слово — ровно, без пробела (D-067), как у детектора
+            self.assertEqual(me.buf, "привет")
             sw.assert_called_once()
             self.assertEqual(sw.call_args[0][0], 0x4190419)  # на русскую
 

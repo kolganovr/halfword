@@ -511,15 +511,15 @@ class LayoutPanelTest(PanelBase):
         # запятая в латинице — буква: слово записывается так, как его узнаёт детектор
         self.req("POST", "/api/layout/never", {"add": "nt,z"})
         self.req("POST", "/api/layout/never", {"add": "GHBDTN"})  # повтор без дублей
-        self.assertEqual(self.app.cfg.layout_never, ["ghbdtn", det.never_key("nt,z")])
+        self.assertEqual(self.app.cfg.layout_never, ["ghbdtn", "nt,z"])
         self.assertEqual(det.never, set(self.app.cfg.layout_never))
         self.assertEqual(self.req("GET", "/api/dict")[1]["layout_never"], sorted(self.app.cfg.layout_never))
         det._cache["x"] = object()
         js = self.req("POST", "/api/layout/never", {"remove": "Ghbdtn"})[1]
-        self.assertEqual(js["layout_never"], [det.never_key("nt,z")])
+        self.assertEqual(js["layout_never"], ["nt,z"])
         self.assertNotIn("ghbdtn", det.never)
         self.assertEqual(det._cache, {})
-        self.assertEqual(self.saved()["layout_never"], [det.never_key("nt,z")])
+        self.assertEqual(self.saved()["layout_never"], ["nt,z"])
         self.req("POST", "/api/layout/never", {"remove": "nt,z"})
         self.assertEqual((self.app.cfg.layout_never, det.never), ([], set()))
 
