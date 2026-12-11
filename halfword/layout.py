@@ -636,8 +636,11 @@ class LayoutDetector:
             return fix
         first, left = toks[k], toks[k - 1] if k > 0 else None
         # в начале строки или сразу за русским словом («ну v,? gjpdjybv» — раскладка сбилась после «ну»)
+        # слово с пунктуацией-буквами («v,?») английским не бывает: сленг после английского слова тоже берём (T-157)
+        non_word = any(not c.isalnum() for c in text[first.start:first.end])
         if not (self._line_start(text, first) or left is not None and left.to_cyr is False
-                and left.status == "right" and left.own_z > 0 and not left.tech):
+                and left.status == "right" and left.own_z > 0 and not left.tech
+                or left is not None and left.status == "right" and not left.tech and non_word):
             return fix
         parts, pos = [], first.start
         for t in toks[k:i]:
@@ -775,7 +778,27 @@ class LayoutDetector:
         word = _match_case(best[0], t.conv_core) if whole else t.conv_core
         fix = LayoutFix(erase=len(t.core), insert=word, original=t.core, to_cyr=t.to_cyr, words=1,
                         margin=best[1], auto=False, closed=False, complete=whole)
-        return fix
+        return self._with_chain_before(text, toks, fix)
+
+    def _with_chain_before(self, text: str, toks: list[_Tok], fix: LayoutFix) -> LayoutFix:
+        """«ghbdtn ltkf»: слова слева в той же ошибочной раскладке исправляем вместе с недописанным («привет дела»), иначе
+        слева остаётся абракадабра (T-154). Слева нужно хотя бы одно слово со статусом «wrong»."""
+        chain = self._chain(toks[:-1])
+        if not chain or chain[0].to_cyr != fix.to_cyr or not any(t.status == "wrong" for t in chain):
+            return fix
+        if any(t.never for t in chain) or text[chain[-1].end:toks[-1].start].strip():
+            return fix
+        start = chain[0].start
+        parts, pos = [], start
+        for t in chain:
+            parts.append(text[pos:t.start])
+            parts.append(t.conv)
+            pos = t.end
+        parts.append(text[pos:toks[-1].start])
+        parts.append(fix.insert)
+        orig = text[start:]
+        return LayoutFix(erase=len(orig), insert="".join(parts), original=orig, to_cyr=fix.to_cyr,
+                         words=len(chain) + 1, margin=fix.margin, auto=False, closed=False, complete=fix.complete)
 
     def _fix(self, text: str, chain: list[_Tok], total: float, auto: bool, closed: bool) -> LayoutFix:
         if self.p.lookback > 0 and closed:

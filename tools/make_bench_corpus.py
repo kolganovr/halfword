@@ -11,8 +11,11 @@ import argparse
 import bz2
 import gzip
 import random
+import re
 from pathlib import Path
 
+# латинская буква внутри русского слова (двойники «а», «о», «с»): в корпусе ломает замер набора (T-159)
+MIXED_RE = re.compile(r"(?=\w*[А-Яа-яЁё])\w*[A-Za-z]\w*")
 OUT = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "bench_open_ru.tsv.gz"
 
 
@@ -21,7 +24,7 @@ def load(path: str) -> list[tuple[int, str]]:
     with bz2.open(path, "rt", encoding="utf-8") as f:
         for line in f:
             p = line.rstrip("\n").split("\t")
-            if len(p) >= 3 and 12 <= len(p[2]) <= 140 and "\t" not in p[2]:
+            if len(p) >= 3 and 12 <= len(p[2]) <= 140 and "\t" not in p[2] and not MIXED_RE.search(p[2]):
                 out.append((int(p[0]), p[2]))
     return out
 

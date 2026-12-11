@@ -31,6 +31,7 @@ class BenchRatchetTest(unittest.TestCase):
             b = self.base["corpora"][name]
             self.assertGreaterEqual(m["saved"], b["saved"] - bench.TOL_SAVED, f"{name}: экономия нажатий")
             self.assertGreaterEqual(m["prec"], b["prec"] - bench.TOL_PREC, f"{name}: доля верных")
+            self.assertGreaterEqual(m["saved_net"], b["saved_net"] - bench.TOL_NET, f"{name}: чистая экономия")
 
     def test_breakdown_adds_up(self):
         for m in self.res["corpora"].values():
@@ -65,7 +66,7 @@ class OpenCorpusTest(unittest.TestCase):
 
     def test_two_disjoint_styles_of_real_sentences(self):
         chat, work = bench.open_messages("chat"), bench.open_messages("work")
-        self.assertGreaterEqual(min(len(chat), len(work)), 3000)
+        self.assertGreaterEqual(min(len(chat), len(work)), 2990)  # из 3000 убраны строки с латиницей в русских словах (T-159)
         self.assertFalse({t for _w, t in chat} & {t for _w, t in work})
         self.assertEqual(bench.open_messages("chat", 50), chat[:50])
         self.assertTrue(all(a[0] < b[0] for a, b in zip(chat, chat[1:])))  # время растёт: граница выборки по времени

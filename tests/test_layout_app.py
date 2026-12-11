@@ -339,7 +339,7 @@ class LayoutAppTest(unittest.TestCase):
         self.assertEqual(self.show().replace, 6)
         self.field.text = "ghbdtn ltkf"          # в поле больше, чем в буфере
         self.me._accept()
-        self.assertEqual(self.field.text, "ghbdtn дела")      # ровно набранное, без пробела (D-066, T-137)
+        self.assertEqual(self.field.text, "привет дела")      # вся цепочка, без пробела (D-066, T-137, T-154)
 
     def test_tab_layout_no_fix_in_field_erases_nothing(self):
         self.me = self.make("suggest")
@@ -557,7 +557,9 @@ class LayoutAppTest(unittest.TestCase):
         self.assertEqual(self.field.text, "ghbdtn ")
         self.assertEqual(self.switched[-1], (EN, False))
         self.assertEqual(self.rows("undone")[0]["how"], "hotkey")
-        self.me._handle("layout_key", W.VK_PAUSE)   # отменённое ниже «нижней границы»: перевода нет
+        self.me._handle("layout_key", W.VK_PAUSE)   # третье нажатие переводит снова (T-155)
+        self.assertEqual(self.field.text, "привет ")
+        self.me._handle("layout_key", W.VK_PAUSE)   # и четвёртое снова откатывает
         self.assertEqual(self.field.text, "ghbdtn ")
 
     def test_hotkey_repeat_after_other_key_or_timeout_is_not_rollback(self):

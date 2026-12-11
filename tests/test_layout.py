@@ -486,8 +486,28 @@ class TechTokenTest(unittest.TestCase):
     def test_slang_after_russian_word(self):
         self.assertEqual(self.fixed("ну v,? gjpdjybv "), "мб, позвоним ")  # раскладка сбилась после «ну»
 
-    def test_slang_not_after_english_word(self):
-        self.assertEqual(self.fixed("call v,? gjpdjybv "), "позвоним ")  # слева английское: «v,» не трогаем
+    def test_slang_with_punctuation_after_english_word(self):
+        # «v,?» английским словом не бывает: берём и после английского слова (T-157, решение Романа 11.12)
+        self.assertEqual(self.fixed("call v,? gjpdjybv "), "мб, позвоним ")
+
+    def test_plain_english_word_before_chain_stays(self):
+        self.assertEqual(self.fixed("call of gjpdjybv "), "позвоним ")  # «of» без знаков может быть английским
+
+    def test_open_word_takes_wrong_layout_chain_to_the_left(self):
+        # T-154: Tab на «ghbdtn ltkf» исправляет всю цепочку, а не только последнее слово
+        f = self.det.detect("ghbdtn ltkf")
+        self.assertEqual((f.original, f.insert, f.erase, f.closed), ("ghbdtn ltkf", "привет дела", 11, False))
+        f = self.det.detect("мы сказали ghbdtn ltkf")
+        self.assertEqual((f.original, f.insert), ("ghbdtn ltkf", "привет дела"))
+
+    def test_open_word_leaves_right_word_to_the_left(self):
+        f = self.det.detect("hello ltkf")
+        self.assertTrue(f is None or f.original == "ltkf")
+
+    def test_comma_is_sign_or_letter_by_context(self):
+        # T-156: запятая после слова — знак, если без неё слово русское; «хлеб» — буква «б»
+        self.assertEqual(self.det.convert_last("ghbdtn, rfr").insert, "привет, как")
+        self.assertEqual(self.det.convert_last("[kt,").insert, "хлеб")
 
     def test_of_is_shcha_before_russian(self):
         self.assertEqual(self.fixed("of ghble? "), "ща приду, ")

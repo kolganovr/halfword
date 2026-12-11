@@ -511,7 +511,7 @@ class App:
             return False
         return primary_lang(focus_hkl(self.fg)) not in (LANG_RUSSIAN, LANG_ENGLISH)
 
-    def _layout_text(self) -> str | None:
+    def _layout_text(self, manual: bool = False) -> str | None:
         """Текст для детектора: после «нижней границы» (отменённое и отклонённое не берём), не длиннее LAYOUT_TAIL.
 
         None — детектора нет (грузится), Predictor применит прежнее правило; "" — раскладку сейчас не проверяем.
@@ -520,6 +520,8 @@ class App:
             return None
         if self._layout_blocked():
             return ""
+        if manual:  # ручная клавиша: явная просьба, «нижняя граница» от отката её не останавливает (T-155)
+            return self.buf[-LAYOUT_TAIL:]
         return self.buf[max(0, self.layout_floor - self.buf_off):][-LAYOUT_TAIL:]
 
     def _later(self, ms: int, fn, *args):
@@ -741,7 +743,7 @@ class App:
             self.manual = {"t": time.time(), "insert": conv, "original": sel, "to_cyr": to_cyr,
                            "words": len(sel.split()), "prev": prev, "fg": self.fg}
             return True
-        text = self._layout_text()
+        text = self._layout_text(manual=True)
         fix = det.convert_last(text) if text else None
         if fix is None or fix.insert == fix.original:
             return True

@@ -44,6 +44,7 @@ HOLDOUT_SHARE = 0.1
 NOTES_EVERY = 10
 CHARS = 50_000            # потолок проверочного текста на корпус
 TOL_SAVED = 0.2           # п.п. экономии
+TOL_NET = 0.2             # п.п. чистой экономии вживую (с ценой взгляда на непринятые показы, T-159)
 TOL_PREC = 1.0            # п.п. доли верных
 TOL_FIX = 1.0             # п.п. доли исправленных опечаток (с шумом)
 TOL_FALSE = 0.5           # ложных замен на 1000 слов (с шумом)
@@ -360,6 +361,8 @@ def compare(cur: dict, base: dict) -> tuple[list[str], bool, bool]:
             bad.append(f"экономия {ds:+.2f} п.п.")
         if dp < -TOL_PREC:
             bad.append(f"верных {dp:+.2f} п.п.")
+        if "saved_net" in b and "saved_net" in m and m["saved_net"] - b["saved_net"] < -TOL_NET:
+            bad.append(f"чистая экономия {m['saved_net'] - b['saved_net']:+.2f} п.п.")
         if b["p95_ms"] and dt > max(0.2, TOL_P95 * b["p95_ms"]):
             bad.append(f"p95 {b['p95_ms']:.2f}→{m['p95_ms']:.2f} мс")
         if "fixed_ok_pct" in b and "fixed_ok_pct" in m:  # колонки шума сравниваем, только если они есть в базе
