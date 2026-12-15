@@ -19,7 +19,7 @@ class LLMHelpersTest(unittest.TestCase):
         self.assertEqual(build_insert([(" ссылку", .5), (" на", .9), (" ста", .3)], " ", .3, 4)[0], "ссылку на")
         self.assertIsNone(build_insert([(" де", .9), (" я", .9)], " де", .3, 4))  # слово уже закончено
         self.assertIsNone(build_insert([(" дела", .2)], " де", .3, 4))            # ниже порога
-        self.assertEqual(build_insert([(" Бат", .8), ("уми", .9)], " Бат", .3, 4, True)[0], "уми")  # конец генерации
+        self.assertEqual(build_insert([(" Кар", .8), ("тина", .9)], " Кар", .3, 4, True)[0], "тина")  # конец генерации
 
     def test_norm_prob(self):
         self.assertAlmostEqual(norm_prob(.02, [(" мне", .07), (" д", .01), (" дела", .02)], " де"), 2 / 3)

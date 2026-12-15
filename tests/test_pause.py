@@ -76,11 +76,11 @@ class PromptWindowTest(unittest.TestCase):
 class TitleTest(unittest.TestCase):
     def test_clean_title(self):
         self.assertEqual(clean_title("msedge.exe", "Почта — Личный — Microsoft​ Edge"), "Почта — Личный")
-        self.assertEqual(clean_title("telegram.exe", "Анна"), "Telegram — Анна")
+        self.assertEqual(clean_title("telegram.exe", "Рабочий чат"), "Telegram — Рабочий чат")
         self.assertEqual(clean_title("telegram.exe", "Telegram"), "Telegram")
         self.assertEqual(clean_title("notepad.exe", "заметка.txt - Блокнот"), "Блокнот — заметка.txt")
-        self.assertEqual(clean_title("obsidian.exe", "00_HOME - Notes - Obsidian v1.8.9"),
-                         "Obsidian — 00_HOME - Notes")
+        self.assertEqual(clean_title("obsidian.exe", "Главная - Notes - Obsidian v1.8.9"),
+                         "Obsidian — Главная - Notes")
 
 
 class AppLogicTest(unittest.TestCase):

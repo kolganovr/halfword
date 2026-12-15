@@ -444,7 +444,7 @@ class LayoutDetector:
 
     def _slang(self, t: _Tok) -> bool:
         """«v,?» — «мб,», «rcn?» — «кст,»: русский сленг, набранный в латинице (его нет в словаре или он редок)."""
-        # «of» → «ща» тоже: в начале строки перед русским словом «of» — это «ща» (решение Романа 05.12)
+        # «of» → «ща» тоже: в начале строки перед русским словом «of» — это «ща»
         return self.p.slang and t.to_cyr is True and not t.never and t.conv_core.lower() in SLANG
 
     def _own_score(self, core: str, to_cyr: bool) -> tuple[float, float]:
@@ -583,7 +583,7 @@ class LayoutDetector:
             fix = self._fix_one(text, prev, switch=False)
             if not self._is_short(prev) and prev.own_z >= p.short_own_max:
                 # «of собака»: «of» — и частое английское слово, и «ща»; без контекста не решить — только
-                # подсказка ⇄ (решение Романа 05.12, T-129: потом решать мини-моделью по контексту)
+                # подсказка ⇄ (T-129: потом решать мини-моделью по контексту)
                 fix.auto = False
             return fix
         return None

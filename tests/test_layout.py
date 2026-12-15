@@ -522,7 +522,7 @@ class LabelLetterTest(unittest.TestCase):
         self.assertEqual(f.insert, insert)
 
     def test_drive_letter_kept(self):
-        self.check("отчёт сохранил на D b dct hf,jnftn ", "и все работает ")
+        self.check("копию положила на D b dct hf,jnftn ", "и все работает ")
         self.check("на диске C gjcvjnhb ", "посмотри ")
         self.check("план B yt hf,jnftn ", "не работает ")
 
