@@ -39,6 +39,23 @@ def _gti(hwnd) -> GUITHREADINFO | None:
     return info if user32.GetGUIThreadInfo(tid, ctypes.byref(info)) else None
 
 
+def pick_caret(here, prev):
+    """Позиция пустого диапазона каретки (here) или правый край символа перед ней (prev).
+
+    Адресная строка Chrome (OmniboxViewViews) отдаёт для пустого диапазона прямоугольник
+    у левого края поля, хотя текст перед курсором читается верно: плашка вставала поверх текста.
+    В строке слева направо каретка не бывает левее конца предыдущего символа той же строки;
+    так вышло — верим символу. Другая строка (перенос) — верим диапазону.
+    """
+    if here is None or prev is None:
+        return here or prev
+    hx, hy, hh, _ = here
+    px, py, _ph, _ = prev
+    if abs(py - hy) < max(hh, 1) / 2 and hx < px - 2:
+        return prev
+    return here
+
+
 class CaretLocator:
     def __init__(self):
         self._uia = None
@@ -97,16 +114,22 @@ class CaretLocator:
             if rng is None:
                 return None
             rects = rng.GetBoundingRectangles()
+            here = None
             if rects and len(rects) >= 4 and rects[3] > 0:
                 x, y, w, h = rects[0], rects[1], rects[2], rects[3]
-                return int(x + w), int(y), int(h), "uia"
-            # пустой диапазон: берём предыдущий символ и его правый край
+                here = (int(x + w), int(y), int(h), "uia")
+                if rng.GetText(1):
+                    return here  # непустое выделение: его правый край
+            # пустой диапазон: сверяем с правым краем предыдущего символа
             r2 = rng.Clone()
             r2.MoveEndpointByUnit(m.TextPatternRangeEndpoint_Start, m.TextUnit_Character, -1)
-            rects = r2.GetBoundingRectangles()
-            if rects and len(rects) >= 4 and rects[-1] > 0:
-                x, y, w, h = rects[-4:]
-                return int(x + w), int(y), int(h), "uia-prev"
+            prev = None
+            if r2.GetText(1) not in ("", "\r", "\n"):
+                rects = r2.GetBoundingRectangles()
+                if rects and len(rects) >= 4 and rects[-1] > 0:
+                    x, y, w, h = rects[-4:]
+                    prev = (int(x + w), int(y), int(h), "uia-prev")
+            return pick_caret(here, prev)
         except Exception as e:
             log.debug("UIA caret: %s", e)
         return None
