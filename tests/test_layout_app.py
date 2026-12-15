@@ -414,9 +414,26 @@ class LayoutAppTest(unittest.TestCase):
         self.assertEqual(A.field_merge("совсем другое", "текст поля"), "текст поля")
         self.assertTrue(A.field_agrees("❯ lf ", "❯ lf"))                          # терминал срезал пробел
 
-    def test_auto_not_on_enter(self):
+    def test_auto_on_enter_fixes_last_word_without_space(self):
+        # T-158: хук придержал Enter (enter_fix), слово исправляется без пробела, потом Enter уходит сам
         self.type_("ghbdtn")
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "привет")
+        self.assertEqual(self.me.buf, "привет")
+        self.assertEqual(self.switched, [(RU, False)])
+        self.assertFalse(self.me.shared.undo_armed)   # после Enter отменять нечего: сообщение ушло
+        self.assertEqual(self.rows("accepted")[0]["how"], "auto")
         self.me._handle("enter")
+        self.assertEqual(self.me.buf, "привет\n")
+
+    def test_enter_fix_leaves_right_word_and_suggest_mode(self):
+        self.type_("привет")
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.ops, [])
+        self.me = self.make("suggest")
+        self.field.text, self.field.ops = "", []
+        self.type_("ghbdtn")
+        self.me._handle("enter_fix")
         self.assertEqual(self.field.ops, [])
 
     def test_third_layout_detector_silent(self):
@@ -949,6 +966,26 @@ class HookLayoutKeysTest(unittest.TestCase):
             self.key(0xA0), self.key(0xA0, up=True)
             self.assertEqual([e for e in self.events() if e[0] == "layout_key"], [])
 
+
+    def test_enter_held_while_last_word_is_decided(self):
+        # T-158: при автозамене Enter придерживается до решения по последнему слову, повтор уходит как обычный Enter
+        sent = []
+        with mock.patch.object(W, "send_key_shifted", lambda *a: sent.append(a)), \
+                mock.patch.object(self.hook, "_watch_gate", lambda seq: None):
+            self.assertFalse(self.key(W.VK_RETURN))           # без автозамены Enter не трогаем
+            self.assertEqual(self.events(), [("enter",)])
+            self.sh.layout_gate = True
+            self.assertTrue(self.key(W.VK_RETURN))
+            self.assertTrue(self.key(W.VK_RETURN, up=True))
+            self.assertEqual(self.events(), [("enter_fix",)])
+            self.assertTrue(self.sh.inserting and self.sh.gated)
+            self.sh.handling_seq = self.sh.gate_seq
+            self.hook.release_held()
+            self.assertEqual([a[0] for a in sent], [W.VK_RETURN])
+            self.assertFalse(self.sh.inserting or self.sh.gated)
+            kb = W.KBDLLHOOKSTRUCT(vkCode=W.VK_RETURN, scanCode=0, dwExtraInfo=W.REPLAY)
+            self.assertFalse(self.hook._handle_key(kb, W.WM_KEYDOWN))   # повтор: обычный Enter
+            self.assertEqual(self.events(), [("enter",)])
 
     def test_held_after_gate_waits_for_its_event(self):
         sent = []

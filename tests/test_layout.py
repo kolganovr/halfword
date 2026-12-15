@@ -533,6 +533,31 @@ class TypingScenariosTest(unittest.TestCase):
         self.assertEqual(r["clean_spoiled"], 0)
         self.assertGreaterEqual(r["errors_fixed"], 0.911)   # замер 10.12: 0.914
 
+    def test_scenarios_with_enter(self):
+        """T-158: сообщение кончается Enter, последнее слово исправляется так же, как перед пробелом."""
+        from halfword import evaluate_typing as E
+        from halfword.mixed_text import mixed_messages
+        det = shared()
+        for scs, floor in ((E.load_scenarios(), 0.968), (E.make_generated(mixed_messages(1), 1), 0.9)):
+            r = E.run(scs, det, enter=True)
+            self.assertEqual(r["clean_spoiled"], 0)
+            self.assertGreaterEqual(r["errors_fixed"], floor)
+
+
+class DetectEndTest(unittest.TestCase):
+    """T-158: detect_end решает по последнему слову перед Enter, пробел после него не вставляет."""
+
+    def test_last_word_fixed_without_space(self):
+        f = shared().detect_end("ghbdtn")
+        self.assertIsNotNone(f)
+        self.assertEqual((f.insert, f.erase, f.original, f.auto), ("привет", 6, "ghbdtn", True))
+        f = shared().detect_end("с docker на ыукмук")
+        self.assertEqual((f.insert, f.erase), ("server", 6))
+
+    def test_nothing_to_fix(self):
+        for text in ("", "привет", "hello world", "ghbdtn ", "привет "):
+            self.assertIsNone(shared().detect_end(text), text)
+
 
 
 class LabelLetterTest(unittest.TestCase):

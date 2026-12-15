@@ -494,6 +494,19 @@ class LayoutDetector:
             toks.append((m.group(0), line_start + m.start()))
         return [self._tok(c, s) for c, s in toks[-(self.p.max_chunks + 4):]]
 
+    def detect_end(self, text: str) -> LayoutFix | None:
+        """Сообщение кончается Enter (T-158): последнее слово решаем так, будто за ним пробел, но пробел не вставляем.
+
+        Только закрытое пробелом исправление, в котором стирается и вставляется этот пробел; текст, уже кончающийся
+        разделителем, решён на нём.
+        """
+        if not text or text[-1].isspace():
+            return None
+        f = self.detect(text + " ")
+        if f is None or not f.closed or not f.original.endswith(" ") or not f.insert.endswith(" "):
+            return None
+        return replace(f, erase=f.erase - 1, insert=f.insert[:-1], original=f.original[:-1])
+
     def detect(self, text: str) -> LayoutFix | None:
         """Исправление для текста перед курсором или None.
 

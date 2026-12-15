@@ -11,8 +11,8 @@ python -X utf8 -m halfword.evaluate_typing [--set scenarios|mixed|public|all] [-
 Модель человека: перед словом другого языка он нажимает переключение (Alt+Shift, две раскладки по кругу), если
 думает, что сейчас не та. Ошибки задаются метками (см. tests/fixtures/layout/scenarios.txt):
 ~ забыл нажать (думает, что нажал); ^ не переключался ради короткого слова; ! заметил и переключил сам;
-раскладка окна в начале строки может отличаться от языка первого слова. Сообщение кончается Enter:
-после последнего слова автозамены нет (как в приложении).
+раскладка окна в начале строки может отличаться от языка первого слова. С --enter сообщение кончается Enter:
+последнее слово исправляется без пробела после него (как в приложении, T-158).
 
 Итог сценария — «верно», если текст в поле совпал с задуманным. Печатаются доли по категориям; личных
 текстов стенд не читает.
@@ -75,7 +75,7 @@ def type_message(sc: Scenario, det: LayoutDetector, trace: list | None = None, e
     """Набрать сообщение; после каждого пробела — автозамена детектора.
 
     enter=False: после последнего слова тоже пробел (сообщение будто продолжается — итог по всем словам);
-    enter=True: последнее слово уходит с Enter, без автозамены, как в приложении."""
+    enter=True: последнее слово уходит с Enter: исправляется без пробела после него (detect_end), как в приложении."""
     actual, belief = sc.start_ru, None
     text = ""
     n = len(sc.words)
@@ -101,6 +101,11 @@ def type_message(sc: Scenario, det: LayoutDetector, trace: list | None = None, e
         typed = w if want_ru is None or actual == want_ru else KM.convert(w, actual)
         text += typed
         if i == n - 1 and enter:
+            f = det.detect_end(text)  # Enter: последнее слово исправляется без пробела (T-158), как в приложении
+            if f is not None and f.auto:
+                text = text[:len(text) - f.erase] + f.insert
+                if trace is not None:
+                    trace.append((f.original, f.insert, f.to_cyr if f.switch else None))
             break
         text += " "
         f = det.detect(text)
@@ -180,7 +185,7 @@ def main(argv=None):
     ap.add_argument("--show", choices=("fail", "all"))
     ap.add_argument("--try", dest="tries", action="append", default=[])
     ap.add_argument("--json", action="store_true")
-    ap.add_argument("--enter", action="store_true", help="последнее слово с Enter, без автозамены (как в приложении)")
+    ap.add_argument("--enter", action="store_true", help="последнее слово с Enter: исправление без пробела (как в приложении)")
     args = ap.parse_args(argv)
     ru, en = Lexicon.load("ru"), Lexicon.load("en")
     det = LayoutDetector(ru, en)

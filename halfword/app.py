@@ -620,6 +620,29 @@ class App:
         self._apply_layout(fix, "auto", before_insert=arm)
         log.debug("автозамена раскладки (%s слов)", fix.words)
 
+    def _layout_enter(self):
+        """Enter при автозамене (T-158): последнее слово исправить без пробела после него.
+
+        Хук придержал сам Enter и повторит его после решения; отмену Backspace не взводим: сообщение уже уйдёт.
+        """
+        if (self._layout_mode() != "auto" or self.layout is None or self.pair is None or not self.pair.ok
+                or self._auto_off() or self.password):
+            return
+        if self.pending_reload:
+            self._sync_field()
+        text = self._layout_text()
+        fix = self.layout.detect_end(text) if text else None
+        if not fix or not fix.auto:
+            return
+        field = self.caret.text_before_caret(fix.erase + SYNC_LAG + 1)
+        if field and not field_agrees(self.buf, field, self._sync_lag()):
+            log.debug("исправление перед Enter пропущено: поле не совпадает с буфером")
+            return
+        if self.shared.gate_expired:
+            return  # сторож уже отпустил Enter: сообщение могло уйти
+        self._apply_layout(fix, "auto")
+        log.debug("автозамена раскладки перед Enter (%s слов)", fix.words)
+
     def _layout_undo(self) -> bool:
         """Backspace, который хук проглотил после автозамены.
 
@@ -981,6 +1004,9 @@ class App:
             self._unlearn_if_erased()
             self.usage.bs()
             self.dismissed = False
+        elif kind == "enter_fix":
+            self._layout_enter()  # хук придержал Enter: решить по последнему слову, Enter повторится после
+            return True
         elif kind == "enter":
             # буфер не стираем: предыдущие абзацы и сообщения — контекст для LLM
             self._learn(self.buf)
