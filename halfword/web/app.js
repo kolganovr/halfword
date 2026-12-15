@@ -1117,7 +1117,7 @@ async function dict() {
     found.textContent = d.total ? `найдено ${num(d.found)} из ${num(d.total)} · показаны самые частые, до 200` : "";
     wordsBox.replaceChildren(d.words.length ? h("table", { class: "tbl" },
       h("thead", {}, h("tr", {}, h("th", { class: "w" }, "Слово"), h("th", { class: "n" }, "Раз набрано"), h("th", {}, ""))),
-      h("tbody", {}, d.words.map(w => h("tr", {}, h("td", { class: "w mono" }, w.word), h("td", { class: "n" }, num(w.n)),
+      h("tbody", {}, d.words.map(w => h("tr", {}, h("td", { class: "w mono" }, w.word), h("td", { class: "n" }, num(Math.max(1, Math.round(w.n)))),
         h("td", { class: "row-act" }, h("div", { class: "actions" },
           h("button", { class: "link", title: "Стереть из ваших слов; вернётся, если наберёте снова", onclick: async () => {
             if (await ask(`Забыть «${w.word}» — слово и сочетания с ним? Если наберёте его снова, оно опять запомнится.`, "Забыть", true)) {

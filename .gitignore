@@ -18,3 +18,4 @@ halfword/_build.json
 *.log
 .env
 *.gguf
+tools/rerank_research/
