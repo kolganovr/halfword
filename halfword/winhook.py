@@ -10,8 +10,10 @@ import ctypes.wintypes as wt
 import logging
 import queue
 import re
+import sys
 import threading
 import time
+import traceback
 from dataclasses import dataclass
 
 from .layout import KeyMap
@@ -48,6 +50,7 @@ CTRLS = (VK_CONTROL, VK_LCONTROL, VK_RCONTROL)
 DOUBLE_SHIFT_S = 0.4   # два тапа Shift подряд не дольше
 GATE_DELIMS = set(".,;:!?)]}\"'»…")  # и пробельные: после них автозамена раскладки смотрит на закрытое слово
 GATE_MAX_S = 0.3       # главный поток не решил за это время (завис на UIA) — придержанный ввод отпускаем сами
+STALL_GATES = 3        # столько гейтов подряд истекло, а главный поток не дошёл и до первого: он висит, ввод больше не придерживаем (T-166)
 MODIFIERS = {0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C, 0x14, 0x90, 0x91}
 NAV = set(range(0x21, 0x29)) | {0x2D, 0x2E}  # PgUp..Down, Insert, Delete
 
@@ -352,6 +355,12 @@ def switch_layout(hkl: int, fg=None, top: bool = False) -> bool:
         return False
 
 
+def main_stack() -> str:
+    """Где сейчас главный поток (для лога зависания, без текста набора)."""
+    frame = sys._current_frames().get(threading.main_thread().ident)
+    return "".join(traceback.format_stack(frame)) if frame else "(стек недоступен)"
+
+
 def send_text(text: str, gap_s: float = 0.002, extra: int = MAGIC):
     """Напечатать текст в активное окно как юникод-нажатия (помечены MAGIC).
 
@@ -422,6 +431,9 @@ class Hook:
         self._shift_down = False   # Shift нажат; пока _shift_clean, других клавиш до его отпускания не было
         self._shift_clean = False
         self._last_tap = 0.0       # когда был предыдущий чистый тап Shift (для double_shift)
+        self._expired_seq = 0      # последний гейт, отпущенный сторожем
+        self._stuck = 0            # сколько гейтов подряд истекло, пока главный поток стоял
+        self._stall_seq = 0        # главный поток висит, пока не дойдёт до этого события: гейт выключен (T-166)
         self._thread_id = 0
         self._kb_proc = HOOKPROC(self._on_kb)
         self._ms_proc = HOOKPROC(self._on_mouse)
@@ -546,7 +558,7 @@ class Hook:
         else:
             ch = self._translate(vk, kb.scanCode, shift, ctrl and alt)
             if ch:
-                if sh.layout_gate and sh.enabled and (ch.isspace() or ch in GATE_DELIMS):
+                if sh.layout_gate and sh.enabled and (ch.isspace() or ch in GATE_DELIMS) and not self._main_stalled():
                     # слово закрыто: пока главный поток решает про автозамену, следующие нажатия придерживаем —
                     # иначе они попадут в поле раньше стирания, и сотрётся не то
                     with self._held_lock:
@@ -628,8 +640,28 @@ class Hook:
             if not (sh.gated and sh.gate_seq == seq):
                 return
             sh.gate_expired = True
+            # главный поток не дошёл даже до прошлого истёкшего гейта — значит, стоит, а не просто медленный
+            self._stuck = self._stuck + 1 if self._expired_seq and sh.handling_seq < self._expired_seq else 1
+            self._expired_seq = seq
+            stalled = self._stuck >= STALL_GATES and not self._stall_seq
+            if stalled:
+                self._stall_seq = seq
         log.info("решение по раскладке не успело за %.0f мс — придержанный ввод отпущен", GATE_MAX_S * 1000)
+        if stalled:
+            log.warning("главный поток не отвечает (%s гейтов подряд): ввод больше не придерживаю, пока не оживёт\n%s",
+                        self._stuck, main_stack())
         self.release_held(force=True)
+
+    def _main_stalled(self) -> bool:
+        """Главный поток висит (T-166): придержанный ввод он не отпустит, а сторож отпускает его вслепую и
+        вперемешку с набором, и текст портится. Ожил: гейт снова включён."""
+        if not self._stall_seq:
+            return False
+        if self.shared.handling_seq >= self._stall_seq:
+            log.info("главный поток ожил: придерживание ввода снова включено")
+            self._stall_seq = self._stuck = 0
+            return False
+        return True
 
     def _translate(self, vk: int, scan: int, shift: bool, altgr: bool) -> str:
         sh = self.shared

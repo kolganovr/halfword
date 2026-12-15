@@ -931,6 +931,44 @@ class HookLayoutKeysTest(unittest.TestCase):
             self.assertEqual(len(sent), 1)
             self.assertFalse(self.sh.gated)
 
+    def test_stalled_main_thread_turns_gate_off(self):
+        # T-166: главный поток стоит часами, сторож отпускает придержанное на каждом пробеле, текст портится.
+        # После 3 истёкших гейтов подряд ввод не придерживаем.
+        sent = []
+        with mock.patch.object(W, "send_key_shifted", lambda *a: sent.append(a)), \
+                mock.patch.object(self.hook, "_watch_gate", lambda seq: None), \
+                mock.patch.object(self.hook, "_translate", lambda vk, sc, sh, ag: " " if vk == 0x20 else "a"), \
+                mock.patch.object(W, "main_stack", lambda: "стек"):
+            self.sh.layout_gate = True
+            self.sh.handling_seq = 0                      # главный поток стоит
+            for _ in range(W.STALL_GATES):
+                self.key(0x20)
+                self.assertTrue(self.key(0x41))           # пока не понятно, что висит: придерживаем
+                with self.assertLogs("halfword.winhook", "INFO"):
+                    self.hook._gate_timeout(self.sh.gate_seq)
+            self.assertFalse(self.key(0x20))              # висит: пробел и буква идут сразу, без придерживания
+            self.assertFalse(self.key(0x41))
+            self.assertFalse(self.sh.inserting or self.sh.gated)
+            self.assertFalse(self.key(W.VK_RETURN))       # Enter тоже не придерживаем
+            self.sh.handling_seq = self.hook.seq          # ожил
+            with self.assertLogs("halfword.winhook", "INFO"):
+                self.key(0x20)
+            self.assertTrue(self.sh.gated)                # гейт снова работает
+
+    def test_slow_but_alive_main_thread_keeps_gate(self):
+        # редкие медленные решения (несколько в день) не выключают гейт: поток доходит до гейтов
+        with mock.patch.object(W, "send_key_shifted", lambda *a: None), \
+                mock.patch.object(self.hook, "_watch_gate", lambda seq: None), \
+                mock.patch.object(self.hook, "_translate", lambda vk, sc, sh, ag: " " if vk == 0x20 else "a"):
+            self.sh.layout_gate = True
+            for _ in range(W.STALL_GATES + 2):
+                self.key(0x20)
+                with self.assertLogs("halfword.winhook", "INFO"):
+                    self.hook._gate_timeout(self.sh.gate_seq)
+                self.sh.handling_seq = self.hook.seq      # главный поток догнал
+            self.key(0x20)
+            self.assertTrue(self.sh.gated)
+
     def test_replayed_shift_keeps_physically_held_shift(self):
         calls = []
 
