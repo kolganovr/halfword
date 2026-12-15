@@ -487,7 +487,7 @@ class TechTokenTest(unittest.TestCase):
         self.assertEqual(self.fixed("ну v,? gjpdjybv "), "мб, позвоним ")  # раскладка сбилась после «ну»
 
     def test_slang_with_punctuation_after_english_word(self):
-        # «v,?» английским словом не бывает: берём и после английского слова (T-157, решение Романа 11.12)
+        # «v,?» английским словом не бывает: берём и после английского слова (T-157)
         self.assertEqual(self.fixed("call v,? gjpdjybv "), "мб, позвоним ")
 
     def test_plain_english_word_before_chain_stays(self):
@@ -544,7 +544,7 @@ class LabelLetterTest(unittest.TestCase):
         self.assertEqual(f.insert, insert)
 
     def test_drive_letter_kept(self):
-        self.check("отчёт сохранил на D b dct hf,jnftn ", "и все работает ")
+        self.check("копию положила на D b dct hf,jnftn ", "и все работает ")
         self.check("на диске C gjcvjnhb ", "посмотри ")
         self.check("план B yt hf,jnftn ", "не работает ")
 

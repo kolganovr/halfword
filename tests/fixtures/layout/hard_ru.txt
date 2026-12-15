@@ -61,7 +61,7 @@ macOS версия стабильнее
 windows 11 обновилась на выходных
 url для логина это https://example.com/login?token=abc123
 email support@example.org ответит за день
-путь C:\Projects\smart-type\src
+путь C:\Projects\demo-app\src
 директория /home/user/projects/code
 версия 1.2.3-beta скачалась
 кодек h265 потребляет меньше памяти

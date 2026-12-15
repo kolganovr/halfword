@@ -462,28 +462,28 @@ class LayoutAppTest(unittest.TestCase):
         """T-130: плашка показала исправление «рфтв» → «hand», а Tab нажат уже после «ща»: не стирать 4 буквы из 6
         («рфhand»), а исправить слово, которое сейчас в поле."""
         self.me = self.make("suggest")
-        self.type_("можно комит и делай рфтв")
+        self.type_("дальше просто сделай рфтв")
         s = self.show()
         self.assertEqual((s.level, s.replace), ("layout", 4))
         sid = self.me.shown_id
         self.type_("ща")                     # плашка не успела смениться
         self.me._accept(sid=sid)
-        self.assertEqual(self.field.text, "можно комит и делай handoff ")
-        self.assertEqual(self.me.buf, "можно комит и делай handoff ")
+        self.assertEqual(self.field.text, "дальше просто сделай handoff ")
+        self.assertEqual(self.me.buf, "дальше просто сделай handoff ")
 
     def test_tab_in_terminal_with_lagging_field_erases_whole_word(self):
         """T-130: на плашке «handoff» (стереть 6), а терминал ещё не дорисовал «ща»: поле «…рфтв». Отставание поля —
         не расхождение: стираем по буферу, а не пересчитываем по полю («рфтв» → «hand», стереть 4 → «рфhand»)."""
         self.exe_name = "windowsterminal.exe"
         self.me = self.make("suggest")
-        self.type_("можно комит и делай рфтвща")
+        self.type_("дальше просто сделай рфтвща")
         s = self.show()
         self.assertEqual((s.insert, s.replace), ("handoff", 6))
         lag = [2]
         self.me.caret = SimpleNamespace(is_password=lambda h: False,
                                         text_before_caret=lambda n: (self.field.text[:len(self.field.text) - lag[0]])[-n:])
         self.me._accept(sid=self.me.shown_id)
-        self.assertEqual(self.field.text, "можно комит и делай handoff ")
+        self.assertEqual(self.field.text, "дальше просто сделай handoff ")
 
     def test_tab_in_terminal_after_lost_letters_keeps_trailing_space(self):
         """T-140: терминал потерял в буфере «rn» (буфер «…ghjt », плашка «у нас новый прое »), а поле отдаёт без

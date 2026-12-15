@@ -36,11 +36,11 @@ class FieldAgreesTest(unittest.TestCase):
         self.assertTrue(A.field_agrees("for i", "for "))       # поле ещё не вставило последний символ
         self.assertFalse(A.field_agrees("ащк ", "for "))       # не та раскладка
         self.assertFalse(A.field_agrees("ащк ", "for ", 12))   # большое отставание (терминал) не делает их «согласными»
-        self.assertTrue(A.field_agrees("❯ gj halfwor", "❯ gj ha", 12))  # терминал отстал на 5 символов
+        self.assertTrue(A.field_agrees("❯ gj readmes", "❯ gj re", 12))  # терминал отстал на 5 символов
 
     def test_field_ahead_of_buffer(self):
         # терминал уже нарисовал нажатие, событие ещё в очереди: не расхождение
-        self.assertTrue(A.field_agrees("❯ nfr у меня во", "❯ nfr у меня воп", 12, ahead=12))
+        self.assertTrue(A.field_agrees("❯ nfr у нас ка", "❯ nfr у нас кам", 12, ahead=12))
         self.assertTrue(A.field_agrees("❯ djghjc", "❯ djghjc gj", 12, ahead=12))
         self.assertFalse(A.field_agrees("❯ djghjc", "❯ djghjc gj", 12))  # без ahead как раньше
         self.assertFalse(A.field_agrees("ащк ", "for d", 12, ahead=12))  # другая раскладка остаётся расхождением
@@ -55,22 +55,22 @@ class FieldAgreesTest(unittest.TestCase):
     def test_field_agrees_soft_wrap(self):
         # T-141: длинная строка ввода Claude Code переносится по словам, пробел в поле становится переводом строки
         pad = " " * 30
-        buf = "отчёт сохранил на D b dct hf,jnbdf"
-        self.assertTrue(A.field_agrees(buf, "❯ отчёт сохранил" + pad + "\n  на D b dct hf,jnbdf", 12, ahead=12))
-        self.assertTrue(A.field_agrees(buf, "❯ отчёт сохранил" + pad + "\n  на D b dct hf,jnb", 12, ahead=12))
-        self.assertTrue(A.field_agrees(buf[:-2], "❯ отчёт сохранил" + pad + "\n  на D b dct hf,jnbdf", 12, ahead=12))
-        self.assertFalse(A.field_agrees(buf, "❯ отчёт сохранил" + pad + "\n  на D b dct hf,jnbtn", 12, ahead=12))
+        buf = "копию положила на D b dct hf,jnbdf"
+        self.assertTrue(A.field_agrees(buf, "❯ копию положила" + pad + "\n  на D b dct hf,jnbdf", 12, ahead=12))
+        self.assertTrue(A.field_agrees(buf, "❯ копию положила" + pad + "\n  на D b dct hf,jnb", 12, ahead=12))
+        self.assertTrue(A.field_agrees(buf[:-2], "❯ копию положила" + pad + "\n  на D b dct hf,jnbdf", 12, ahead=12))
+        self.assertFalse(A.field_agrees(buf, "❯ копию положила" + pad + "\n  на D b dct hf,jnbtn", 12, ahead=12))
 
     def test_sync_keeps_buffer_on_soft_wrap(self):
         me = make_app(Path(tempfile.mkdtemp()))
         me._handle("char", "x")
-        me._reset_buf("отчёт сохранил на D b dct hf,jnbdf")
+        me._reset_buf("копию положила на D b dct hf,jnbdf")
         me.pending_reload = False
         me.exe = "windowsterminal.exe"
-        me.caret.text_before_caret = lambda n=0: "❯ отчёт сохранил" + " " * 30 + "\n  на D b dct hf,jnb"
+        me.caret.text_before_caret = lambda n=0: "❯ копию положила" + " " * 30 + "\n  на D b dct hf,jnb"
         for _ in range(A.SYNC_GIVE_UP + 1):
             me._sync_field()
-        self.assertEqual(me.buf, "отчёт сохранил на D b dct hf,jnbdf")
+        self.assertEqual(me.buf, "копию положила на D b dct hf,jnbdf")
         self.assertTrue(me.sync_ok)
 
 
