@@ -761,6 +761,87 @@ class LayoutAppTest(unittest.TestCase):
         self.me.events.put((3, "char", " "))
         self.me._poll()
         self.assertEqual(released, [3])
+    # --- хук и приложение вместе: придержанные после пробела нажатия повторяются в окно ---
+    REPLAY_VK = {"y": 0x59, "e": 0x45, "b": 0x42, "n": 0x4E, "s": 0x53, " ": 0x20}
+    REPLAY_CH = {EN: {0x59: "y", 0x45: "e", 0x42: "b", 0x4E: "n", 0x53: "s", 0x20: " "},
+          RU: {0x59: "н", 0x45: "у", 0x42: "и", 0x4E: "т", 0x53: "ы", 0x20: " "}}
+
+    def _wire_hook(self, lag, before="она написала мне "):
+        """Поле Electron (UIA) отдаёт текст с отставанием на lag символов."""
+        self.exe_name = "electronapp.exe"
+        self.me = me = self.make("auto")
+        q, sh = queue.Queue(), W.Shared(enabled=True, layout_hotkey="none")
+        self.hook = hook = W.Hook(q, sh)
+        me.shared, me.hook, me.events = sh, hook, q
+        field = self.field
+
+        def deliver(vk, extra):
+            kb = W.KBDLLHOOKSTRUCT(vkCode=vk, scanCode=0, dwExtraInfo=extra)
+            if not hook._handle_key(kb, W.WM_KEYDOWN):
+                field.text += self.REPLAY_CH[self.hkl][vk]
+            hook._handle_key(W.KBDLLHOOKSTRUCT(vkCode=vk, scanCode=0, dwExtraInfo=extra), W.WM_KEYUP)
+        self.deliver = deliver
+        for p in (mock.patch.object(hook, "_translate", lambda vk, sc, shift, ag: self.REPLAY_CH[sh.hkl_override or self.hkl][vk]),
+                  mock.patch.object(hook, "_watch_gate", lambda seq: None),
+                  mock.patch.object(W, "_down", lambda vk: False),
+                  mock.patch.object(W, "send_key_shifted", lambda vk, sc, ext, shift: deliver(vk, W.REPLAY))):
+            p.start()
+            self.addCleanup(p.stop)
+        self.hkl = RU
+        for ch in before:
+            field.text += ch
+            me._handle("char", ch)
+        self.hkl = EN
+        me._update_gate()
+        me.caret = SimpleNamespace(is_password=lambda h: False, locate=lambda h: (1, 1, 1, "t"),
+                                   text_before_caret=lambda n: field.text[:len(field.text) - lag][-n:])
+
+    def _pump(self):
+        me, sh = self.me, self.me.shared
+        while not me.events.empty():
+            ev = me.events.get()
+            me.last_seq = sh.handling_seq = ev[0]
+            try:
+                me._handle(ev[1], *ev[2:])
+            finally:
+                if sh.gated and ev[0] >= sh.gate_seq:
+                    self.hook.release_held()
+
+    def test_replay_after_space_waits_for_next_word_decision(self):
+        """Фраза из коротких слов в чужой раскладке набрана быстрее, чем главный поток решает: после решения по
+        первому слову хук повторял всё придержанное разом, вместе со вторым пробелом и буквами за ним. Решение по
+        второму слову (стереть оба) приходило, когда в поле уже была следующая буква, и стирало не то, а поле
+        с отставанием это прятало: выходило «yну и ы » или «yeну и  » вместо «ну и ты »."""
+        for lag in (0, 1, 2):
+            with self.subTest(lag=lag):
+                if lag:
+                    self.doCleanups()
+                    self.setUp()
+                self._wire_hook(lag)
+                keys = "ye b ns "
+                woke = 4 + lag   # после этой клавиши главный поток разбирает очередь
+                for i, k in enumerate(keys):
+                    self.deliver(self.REPLAY_VK[k], 0)
+                    if i == woke:
+                        self._pump()
+                self._pump()
+                self.assertEqual(self.field.text, "она написала мне ну и ты ")
+                self.assertEqual(self.me.buf, "она написала мне ну и ты ")
+                self.assertFalse(self.me.shared.inserting or self.me.shared.gated)
+
+
+    def test_no_erase_when_window_already_has_newer_keys(self):
+        """Главный поток думал дольше сторожа гейта: придержанное ушло в окно, а поле с отставанием на 2 символа
+        совпадает с буфером. Стирание по буферу задевало уже набранное («yeну ты »): исправление пропускаем."""
+        self._wire_hook(2, before="открой release ")
+        for i, k in enumerate("ye b ns "):
+            self.deliver(self.REPLAY_VK[k], 0)
+            if i == 2:
+                self.hook._gate_timeout(self.me.shared.gate_seq)
+        self._pump()
+        self.assertNotIn("ye", self.field.text.replace("ye b ns", ""))  # порча — смесь латиницы и исправления
+        self.assertIn(self.field.text, ("открой release ye b ns ", "открой release ну и ты "))
+        self.assertEqual(self.me.buf, self.field.text)
 
 class ConfigCompatTest(unittest.TestCase):
     def load(self, d: dict) -> C.Config:

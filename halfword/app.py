@@ -605,12 +605,23 @@ class App:
             return
         if self.shared.gate_expired:
             return  # сторож гейта уже отпустил набранное после разделителя: стирать вслепую нельзя
+        if self._typed_ahead():
+            return
         def arm(prev):  # Backspace, придержанный с пробела, повторится в конце вставки — он уже отмена
             self.undo = {"fix": fix, "prev": prev or self.pair.hkl(not fix.to_cyr), "end": self._end()}
             self.shared.undo_armed = True
 
         self._apply_layout(fix, "auto", before_insert=arm)
         log.debug("автозамена раскладки (%s слов)", fix.words)
+
+    def _typed_ahead(self) -> bool:
+        """В окно уже ушли нажатия новее того, по которому решаем (T-174): стирание по буферу снесло бы их, а
+        поле с отставанием (UIA в Electron) этого не покажет, сверка с ним не спасает."""
+        sh = self.shared
+        if getattr(sh, "passed_seq", 0) > sh.handling_seq:
+            log.debug("автозамена раскладки пропущена: в окне уже набрано дальше")
+            return True
+        return False
 
     def _layout_undo(self) -> bool:
         """Backspace, который хук проглотил после автозамены.
@@ -658,12 +669,21 @@ class App:
                 words.append(core)
         return words
 
+    @staticmethod
+    def _reject_key(text: str) -> str:
+        return hashlib.sha1("".join(text.lower().split()).encode("utf-8")).hexdigest()[:16]
+
+    def _undone_before(self, original: str) -> bool:
+        """Исправление этого текста (или одного из его слов) уже отменяли: есть счёт отказов в layout_state."""
+        undo = (self.layout_state or {}).get("undo") or {}
+        return any(self._reject_key(t) in undo for t in [original, *original.split()] if t.strip())
+
     def _count_reject(self, fix, info: dict):
         """Второй отказ от исправления того же слова (отмена автозамены или Esc на плашке) — в исключения (layout_never).
 
         Счётчики хранятся по хэшу слова, а не по тексту, и не больше LAYOUT_STATE_MAX: набранное на диск не пишем.
         """
-        key = hashlib.sha1("".join(fix.original.lower().split()).encode("utf-8")).hexdigest()[:16]
+        key = self._reject_key(fix.original)
         if self.layout_state is None:
             self.layout_state = {}
         undo = self.layout_state.setdefault("undo", {})
