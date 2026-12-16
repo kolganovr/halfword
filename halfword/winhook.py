@@ -50,6 +50,8 @@ CTRLS = (VK_CONTROL, VK_LCONTROL, VK_RCONTROL)
 DOUBLE_SHIFT_S = 0.4   # два тапа Shift подряд не дольше
 GATE_DELIMS = set(".,;:!?)]}\"'»…")  # и пробельные: после них автозамена раскладки смотрит на закрытое слово
 GATE_MAX_S = 0.3       # главный поток не решил за это время (завис на UIA) — придержанный ввод отпускаем сами
+PASSED_EVENTS = ("char", "bs", "enter", "reset")  # их нажатие окно получает (остальные хук проглатывает)
+PENDING_GATE = 1 << 62  # gate_seq повторённого разделителя, пока хук не дал номер его событию (T-174)
 STALL_GATES = 3        # столько гейтов подряд истекло, а главный поток не дошёл и до первого: он висит, ввод больше не придерживаем (T-166)
 MODIFIERS = {0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C, 0x14, 0x90, 0x91}
 NAV = set(range(0x21, 0x29)) | {0x2D, 0x2E}  # PgUp..Down, Insert, Delete
@@ -411,6 +413,7 @@ class Shared:
     gate_seq: int = 0          # событие разделителя, решения по которому ждёт придержанный ввод
     handling_seq: int = 0      # какое событие сейчас обрабатывает главный поток
     gate_expired: bool = False  # главный поток не успел за GATE_MAX_S: ввод отпущен, автозамену по этому слову не делать
+    passed_seq: int = 0        # последнее событие, чьё нажатие ушло в окно (не проглочено и не придержано), T-174
     typing: bool = False       # главный поток печатает вставку: сторож гейта ждёт её конца
     hkl_override: int = 0      # раскладка, на которую только что переключили окно (оно её ещё не применило)
     hkl_override_until: float = 0.0
@@ -434,6 +437,8 @@ class Hook:
         self._expired_seq = 0      # последний гейт, отпущенный сторожем
         self._stuck = 0            # сколько гейтов подряд истекло, пока главный поток стоял
         self._stall_seq = 0        # главный поток висит, пока не дойдёт до этого события: гейт выключен (T-166)
+        self._regate = 0           # повтор остановлен на разделителе: ждём его события, чтобы взять номер (T-174)
+        self._regate_n = 0
         self._thread_id = 0
         self._kb_proc = HOOKPROC(self._on_kb)
         self._ms_proc = HOOKPROC(self._on_mouse)
@@ -442,6 +447,8 @@ class Hook:
     def _emit(self, *ev):
         self.seq += 1
         self.emit_t, self.emit_seq = time.perf_counter(), self.seq  # T-120: задержка нажатие -> плашка
+        if ev[0] in PASSED_EVENTS:
+            self.shared.passed_seq = self.seq
         self.events.put((self.seq,) + ev)
 
     # --- Ctrl на время вставки по Ctrl+→ ---
@@ -538,7 +545,10 @@ class Hook:
             self._emit("variant", 1 if vk == VK_DOWN else -1)
             return True
         if vk == VK_PACKET:
-            self._emit("char", chr(kb.scanCode))
+            ch = chr(kb.scanCode)
+            if kb.dwExtraInfo == REPLAY and (ch.isspace() or ch in GATE_DELIMS):
+                self._take_regate()
+            self._emit("char", ch)
             return False
         if vk == VK_ESCAPE:
             self._emit("dismiss")
@@ -569,6 +579,8 @@ class Hook:
                             sh.inserting = sh.gated = True
                             sh.gate_seq, sh.gate_expired = self.seq + 1, False  # seq события, которое сейчас уйдёт
                             self._watch_gate(sh.gate_seq)
+                    if kb.dwExtraInfo == REPLAY:
+                        self._take_regate()
                 self._emit("char", ch)
             elif ctrl and alt:
                 self._emit("reset", "shortcut")
@@ -637,7 +649,19 @@ class Hook:
                     items, self._held = self._held, []
                     if not items:
                         sh.inserting = sh.gated = False
+                        self._regate = 0
                         return
+                    if not force:
+                        items, rest = self._split_replay(items)
+                        if rest:
+                            # T-174: за разделителем есть ещё нажатия. Повторить всё разом нельзя: решение по слову
+                            # перед этим разделителем придёт, когда буквы за ним уже в поле, и стирание по буферу
+                            # снесёт не то. Остаток ждёт решения, как ввод после настоящего разделителя
+                            self._held = rest
+                            self._regate_n += 1
+                            self._regate = PENDING_GATE + self._regate_n
+                            sh.gated, sh.gate_seq, sh.gate_expired = True, self._regate, False
+                            self._watch_gate(self._regate)
                 for it in items:
                     if it[0] == "text":
                         send_text(it[1], gap_s=0, extra=REPLAY)
@@ -645,6 +669,32 @@ class Hook:
                         send_key_shifted(it[1], it[2], it[3], it[4])
                     else:
                         send_key(it[1], it[2], it[3])
+
+    def _split_replay(self, items: list) -> tuple[list, list]:
+        """Придержанное разбить после первого разделителя: (повторить сейчас, придержать до решения по нему)."""
+        sh = self.shared
+        if not (sh.layout_gate and sh.enabled) or self._stall_seq:
+            return items, []
+        for i, it in enumerate(items[:-1]):
+            if it[0] == "text":
+                ch = it[1]
+            elif it[0] == "key" and it[1] not in (VK_RETURN, VK_TAB, VK_BACK, VK_ESCAPE):
+                ch = self._translate(it[1], it[2], it[4], False)  # раскладка уже та, в которой окно его получит
+            else:
+                continue
+            if ch and (ch.isspace() or ch in GATE_DELIMS):
+                return items[:i + 1], items[i + 1:]
+        return items, []
+
+    def _take_regate(self):
+        """Повторённый разделитель, на котором release_held остановил повтор: гейт ждёт событие, которое сейчас уйдёт."""
+        sh = self.shared
+        with self._held_lock:
+            if not self._regate or sh.gate_seq != self._regate:
+                return
+            self._regate = 0
+            sh.gate_seq = self.seq + 1
+        self._watch_gate(sh.gate_seq)
 
     def _watch_gate(self, seq: int):
         t = threading.Timer(GATE_MAX_S, self._gate_timeout, (seq,))
@@ -660,12 +710,14 @@ class Hook:
             if not (sh.gated and sh.gate_seq == seq):
                 return
             sh.gate_expired = True
-            # главный поток не дошёл даже до прошлого истёкшего гейта — значит, стоит, а не просто медленный
-            self._stuck = self._stuck + 1 if self._expired_seq and sh.handling_seq < self._expired_seq else 1
-            self._expired_seq = seq
-            stalled = self._stuck >= STALL_GATES and not self._stall_seq
-            if stalled:
-                self._stall_seq = seq
+            stalled = False
+            if seq < PENDING_GATE:  # повторённый разделитель так и не дошёл до хука: о главном потоке это не говорит
+                # главный поток не дошёл даже до прошлого истёкшего гейта — значит, стоит, а не просто медленный
+                self._stuck = self._stuck + 1 if self._expired_seq and sh.handling_seq < self._expired_seq else 1
+                self._expired_seq = seq
+                stalled = self._stuck >= STALL_GATES and not self._stall_seq
+                if stalled:
+                    self._stall_seq = seq
         log.info("решение по раскладке не успело за %.0f мс — придержанный ввод отпущен", GATE_MAX_S * 1000)
         if stalled:
             log.warning("главный поток не отвечает (%s гейтов подряд): ввод больше не придерживаю, пока не оживёт\n%s",

@@ -225,6 +225,11 @@ class Params:
     tech_own_max: float = 0.5    # набранное по буквенным тройкам не похоже на русское слово (оценка ниже)
     tech_part_z: float = 2.0     # части «main.py», «GitHub» — английские слова не реже такой частоты
     slang: bool = True           # сленг в начале строки перед цепочкой («v,? gjpdjybv» → «мб, позвоним»)
+    # перевод в латиницу, которого нет в английском словаре и который знаком только по своим текстам, а по буквенным
+    # тройкам на английское не похож (оценка ниже этой), — не автозаменой, а подсказкой: такой счёт бывает выученным
+    # мусором (русское слово однажды ушло в поле английскими буквами), и автозамена по нему меняет русское слово на
+    # мусор и переключает раскладку. Обычные латинские термины по буквам похожи на английские и исправляются, как раньше
+    ru2en_personal_chars: float = -1.0  # стенд: notes R3+ 97.8% против 97.9% без правила, остальные наборы без изменений
 
 
 @dataclass
@@ -521,7 +526,28 @@ class LayoutDetector:
         closed = text[-1].isspace() or self._closed_by_punct(toks[-1], text)
         if not closed:
             return self._open(text, toks)
-        return self._closed(text, toks)
+        fix = self._closed(text, toks)
+        if fix is not None and fix.auto and not fix.to_cyr and self._personal_latin(fix):
+            fix = replace(fix, auto=False)
+        return fix
+
+    def _personal_latin(self, fix: LayoutFix) -> bool:
+        """В переводе есть латинское слово, которого нет в английском словаре, по буквам на английское не похожее,
+        а в своих текстах оно встречалось."""
+        typed = set(fix.original.split())
+        for w in fix.insert.split():
+            core = w.strip(".,;:?!\"'()").lower()
+            if w in typed or not core or not any(ch in self.keys.lat_chars for ch in core):
+                continue
+            if self.en.zipf(core) <= 0 and self.known(core) > 0 and self._letters_score(core, False) < self.p.ru2en_personal_chars:
+                return True
+        return False
+
+    def _letters_score(self, w: str, cyr: bool) -> float:
+        """Оценка незнакомого слова только по буквенным тройкам (без словаря и своих текстов), как в word_score."""
+        p = self.p
+        m = (self.ru if cyr else self.en).chars.mean_log2(w)
+        return min(p.unk_cap, p.unk_at + p.unk_slope * (m - p.unk_mid))
 
     def _closed_by_punct(self, last: _Tok, text: str) -> bool:
         """«ghbdtn?» — после слова пунктуация, которая не буква ни в одной раскладке."""

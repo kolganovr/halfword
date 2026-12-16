@@ -559,6 +559,34 @@ class DetectEndTest(unittest.TestCase):
             self.assertIsNone(shared().detect_end(text), text)
 
 
+class PersonalLatinTest(unittest.TestCase):
+    """Латинский мусор в личной модели не делает автозамену в латиницу.
+
+    Русское слово, которого нет в словаре («шмыгечка»), однажды ушло в поле английскими буквами («ivsutxrf») и
+    выучилось как слово: оно похоже на английское не меньше, чем набранное на русское. Двух таких счётов хватало,
+    чтобы детектор сам менял русское слово на латинский мусор и переключал раскладку."""
+
+    def det(self, counts):
+        base = shared()
+        return LayoutDetector(ru=base.ru, en=base.en, known=lambda w: counts.get(w, 0))
+
+    def test_learned_garbage_does_not_auto_fix(self):
+        det = self.det({"ivsutxrf": 2})
+        for text in ("шмыгечка ", "привет шмыгечка "):
+            f = det.detect(text)
+            self.assertFalse(f is not None and f.auto, (text, f))
+        f = det.detect_end("привет шмыгечка")
+        self.assertFalse(f is not None and f.auto, f)
+
+    def test_dictionary_targets_still_auto(self):
+        det = self.det({"ivsutxrf": 2, "server": 3})
+        self.assertEqual(det.detect("ащк ").insert, "for ")
+        f = det.detect("с docker на ыукмук ")
+        self.assertTrue(f.auto)
+        self.assertIn("server", f.insert)
+        self.assertEqual(det.detect("ghbdtn ").insert, "привет ")
+
+
 
 class LabelLetterTest(unittest.TestCase):
     """T-141: «на D b dct» — заглавная латинская буква посреди русской фразы остаётся, цепочка за ней переводится."""
