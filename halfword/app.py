@@ -15,6 +15,7 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
+from collections import deque
 from dataclasses import replace as dc_replace
 
 from . import config as C
@@ -45,6 +46,9 @@ SYNC_CHARS = 64        # сколько текста поля сверять с 
 SYNC_LAG = 3           # поле может отставать от буфера на столько символов (приложение ещё не вставило)
 TERMINAL_LAG = 12      # в терминале (Claude Code рисует ввод сам) поле отстаёт сильнее: до 5–6 символов на быстром наборе (T-108)
 TERMINAL_EXES = {"windowsterminal.exe", "conhost.exe", "openconsole.exe", "wezterm-gui.exe", "alacritty.exe", "mintty.exe"}
+RECENT_MAX = 32        # сколько недавних состояний буфера помнить
+FIELD_STALE_S = 1.5    # столько поле может показывать прежнее состояние буфера: стёртую букву, текст до замены
+TERMINAL_SETTLE_S = 0.4  # столько после замены поле терминала не сверяем: оно ещё показывает старый текст
 SYNC_GIVE_UP = 5       # столько расхождений подряд — поле отдаёт не тот текст, в этом окне больше не сверяем
 CYR_RE = re.compile(r"[А-Яа-яЁё]")
 LAYOUT_TAIL = 400      # сколько символов текста отдаём детектору раскладки (смотрит на последние слова)
@@ -130,7 +134,28 @@ def field_agrees(buf: str, field: str, lag_max: int = SYNC_LAG, ahead: int = 0) 
         n = min(len(b0), len(fj))
         if n >= 2 and b0[-n:] == fj[-n:]:
             return True
-    return False
+    return "\n" in buf and _line_agrees(_ws_free(buf[buf.rindex("\n") + 1:]), f, lag_max, ahead)
+
+
+def _line_agrees(line: str, f: str, lag_max: int, ahead: int) -> bool:
+    """После Enter поле чата или терминала пустое, а буфер помнит прошлое сообщение: сверяем только новую строку.
+
+    Прежде начало нового сообщения сравнивалось с хвостом прошлого, и каждая буква была расхождением: буфер «чинился»
+    отстающим полем и терял буквы, сверка выключалась, а автозамена пропускала первые слова (T-176).
+    Короткое совпадение засчитываем, только если перед ним начало поля или приглашение: одна буква совпадёт и случайно.
+    """
+    def same(b: str, g: str) -> bool:
+        if len(b) >= len(g):
+            return b.endswith(g)
+        return g.endswith(b) and (g[-len(b) - 1] in PROMPT_CHARS or len(b) >= 4)
+
+    for lag in range(min(lag_max, len(line)) + 1):
+        b = line[:len(line) - lag]
+        if not b:
+            return f[-1] in PROMPT_CHARS  # новая строка ещё не нарисована
+        if same(b, f):
+            return True
+    return any(same(line, f[:len(f) - j]) for j in range(1, min(ahead, len(f) - 1) + 1))
 
 
 def _ws_free(s: str) -> str:
@@ -185,7 +210,9 @@ def field_merge(buf: str, field: str, lag_max: int = SYNC_LAG, keyed: str = "") 
             head = keyed[:len(keyed) - k]
             hs = _nospace(head)
             if hs and fs.endswith(hs):
-                return join_field(f, keyed[len(head):].lstrip(" ") if f.endswith(" ") else keyed[len(head):])
+                return join_field(f, keyed[len(head.rstrip(" ")):])  # пробел в конце поля срезан выше — вернуть его
+        if fs and fs[-1] in PROMPT_CHARS:
+            return join_field(f, keyed)  # в поле одно приглашение: не нарисовано ещё ничего из набранного
     return field
 
 
@@ -281,6 +308,7 @@ class App:
         self.key_hint = "→" if self.shared.accept_right else "Tab"
         self.buf = ""
         self.keyed = ""       # последние буквы, набранные клавишами подряд: пересверка с отстающим полем (T-142)
+        self.recent: deque = deque(maxlen=RECENT_MAX)  # недавние концы буфера: поле могло отстать до любого из них
         self.buf_off = 0      # абсолютная позиция начала buf (буфер — скользящее окно BUF_MAX)
         self.history: dict[int, Suggestion] = {}  # показанные подсказки по id: Tab вставляет ту, что была на плашке
         self.shown_id = 0
@@ -580,6 +608,7 @@ class App:
             self._switch(fix.to_cyr, row)  # «main b stable»: «b» исправлено задним числом, окно уже в нужной
         elif row is not None:
             row["switch_ok"] = True
+        self._remember()
         self.buf = self.buf[:max(0, len(self.buf) - fix.erase)]
         self._append(fix.insert)
         self.sync_due = self.pending_reload = False  # поле ещё обрабатывает замену: сверять с ним рано
@@ -596,12 +625,15 @@ class App:
             return
         if self.pending_reload:
             self._sync_field()  # контекст после клика: сначала настоящий текст поля
+        part, self.inword = getattr(self, "inword", None), None
         text = self._layout_text()
         fix = self.layout.detect(text) if text else None
         if not fix or not (fix.auto and fix.closed):
+            if part is not None:
+                self._rearm_inword(part)
             return
         field = self.caret.text_before_caret(fix.erase + SYNC_LAG + 1)
-        if field and not field_agrees(self.buf, field, self._sync_lag()):
+        if field and not self._field_ok(field):
             log.debug("автозамена раскладки пропущена: поле не совпадает с буфером")
             if DEBUG:
                 log.debug("  буфер %r, поле %r", self.buf[-16:], field[-16:])
@@ -622,6 +654,64 @@ class App:
         self._apply_layout(fix, "auto", before_insert=arm)
         log.debug("автозамена раскладки (%s слов)", fix.words)
 
+    def _rearm_inword(self, part: dict):
+        """Слово, исправленное посреди набора, дописано: отмена двумя Backspace — как после замены на пробеле."""
+        done = self.buf[max(0, part["start"] - self.buf_off):]
+        fix = part["fix"]
+        rest = done[len(fix.insert):-1]
+        if part["start"] < self.buf_off or not done.startswith(fix.insert) or any(c.isspace() for c in rest):
+            return
+        orig = fix.original + self.layout.keys.convert(rest, not fix.to_cyr) + done[-1]
+        full = dc_replace(fix, erase=len(orig), insert=done, original=orig, closed=True)
+        self.undo = {"fix": full, "prev": part["prev"], "end": self._end(),
+                     "counted": (fix.erase, len(fix.insert)),  # в статистику попало только начало слова
+                     "trusted": self.sync_ok and self.exe not in TERMINAL_EXES}
+        self.shared.undo_armed = True
+
+    def _layout_inword(self, ch: str):
+        """Автозамена посреди слова (T-176): начало слова однозначно набрано не в той раскладке — переводим его и
+        переключаем окно, не дожидаясь пробела. Следующие клавиши придерживаем на время решения; если новые уже ушли
+        в окно, пропускаем: решим на следующей букве."""
+        if (not getattr(self.cfg, "layout_inword", True) or ch.isspace() or self._layout_mode() != "auto"
+                or self.layout is None or self.pair is None or not self.pair.ok or self._auto_off()
+                or self.pending_reload):
+            return
+        text = self._layout_text()
+        fix = self.layout.detect_inword(text) if text else None
+        if not fix or self._undone_inword(fix.original.split()[-1].lower()):
+            return  # это слово уже отменяли: до пробела не трогаем
+        sh = self.shared
+        hold = getattr(self.hook, "hold_input", None)
+        if hold is not None and not hold(sh.handling_seq):
+            return
+        try:
+            field = self.caret.text_before_caret(fix.erase + self._sync_lag() + 1)
+            if field and not self._field_ok(field):
+                log.debug("замена посреди слова пропущена: поле не совпадает с буфером")
+                return
+            if sh.gate_expired or self._typed_ahead():
+                return
+
+            def arm(prev):
+                # обрывок слова в исключения не годится: отмену не считаем
+                self.undo = {"fix": fix, "prev": prev or self.pair.hkl(not fix.to_cyr), "end": self._end(),
+                             "trusted": False}
+                self.inword = {"start": self._end() - len(fix.insert), "fix": fix, "prev": self.undo["prev"]}
+                sh.undo_armed = True
+
+            self._apply_layout(fix, "auto", before_insert=arm)
+            log.debug("автозамена раскладки посреди слова (%s слов)", fix.words)
+        finally:
+            if hold is not None:
+                self.hook.release_held()
+
+    def _undone_inword(self, start: str) -> bool:
+        """Начало слова совпадает с отменённым. Отменить могли и обрывок («cgti»): его продолжение — то же слово.
+        Короткие слова цепочки («yt») продолжением не считаем: с них начинается слишком много других слов."""
+        least = self.layout.p.inword_letters
+        return any(w.startswith(start) or (len(w) >= least and start.startswith(w))
+                   for w in getattr(self, "undone_words", ()))
+
     def _layout_enter(self):
         """Enter при автозамене (T-158): последнее слово исправить без пробела после него.
 
@@ -640,7 +730,7 @@ class App:
             log.debug("исправление перед Enter пропущено: это слово уже отменяли")
             return
         field = self.caret.text_before_caret(fix.erase + SYNC_LAG + 1)
-        if field and not field_agrees(self.buf, field, self._sync_lag()):
+        if field and not self._field_ok(field):
             log.debug("исправление перед Enter пропущено: поле не совпадает с буфером")
             return
         if self.shared.gate_expired:
@@ -671,6 +761,7 @@ class App:
         if u is None or u["end"] != self._end():
             send_key(VK_BACK, extra=MAGIC)  # отменять уже нечего — это был обычный Backspace
             return self._handle("bs")
+        self.inword = None
         fix = u["fix"]
         if not u.get("soft") and fix.insert and not fix.insert[-1].isalnum() and len(fix.insert) > 1:
             send_key(VK_BACK, extra=MAGIC)
@@ -682,6 +773,8 @@ class App:
             self.shared.undo_armed = True
             return True
         fix = u["fix"]
+        words = u.get("full", fix).original.lower().split()
+        self.undone_words = (getattr(self, "undone_words", []) + words)[-50:]  # только в памяти, до выхода
         full = u.get("full", fix)  # исправление целиком, с разделителем: для журнала, статистики и исключений
         self._hide()
         self._switch_hkl(u["prev"])  # до вставки: придержанные нажатия повторятся уже в прежней раскладке
@@ -692,7 +785,7 @@ class App:
         self._insert(fix.original, erase=len(fix.insert))
         info = layout_info(full.original, full.to_cyr, full.words, self._layout_mode(), "auto")
         self.usage.layout_done("undone", info, self.exe)
-        self.stats.layout_fixed(full.erase, len(full.insert), undo=True)
+        self.stats.layout_fixed(*u.get("counted", (full.erase, len(full.insert))), undo=True)
         if u.get("trusted", True):
             self._count_reject(full, info)
         else:
@@ -952,6 +1045,7 @@ class App:
 
     def _handle(self, kind: str, *args) -> bool:
         """→ True, если событие могло изменить текст (тогда LLM спрашиваем заново)."""
+        self._remember()
         if kind != "layout_undo":
             self._disarm_undo()  # любое событие, кроме самой отмены, закрывает окно отмены автозамены
         if kind != "layout_key":
@@ -1022,7 +1116,9 @@ class App:
             self.keyed = (self.keyed + ch)[-TERMINAL_LAG:]
             self.dismissed = False
             self._layout_auto(ch)
+            self._layout_inword(ch)
         elif kind == "bs":
+            self.inword = None
             self._miss_bs(self.buf[-1:])
             self.buf = self.buf[:-1]
             self.keyed = self.keyed[:-1]
@@ -1041,6 +1137,9 @@ class App:
             self.need_check = True
             self.anchor = None
             self.dismissed = False
+            self.keyed = ""  # набранное до Enter в новой строке поля не стоит: с ним пересверка не сходилась (T-176)
+            if self.exe in TERMINAL_EXES:
+                self.sync_ok, self.sync_miss = True, 0  # новая строка ввода: сверке новая попытка
         elif kind == "reset":
             if args and args[0] == "ctrl-bs" and self.learned and self._end() - self.learned[0] <= 1:
                 # Ctrl+Backspace сразу после выученного слова (принятой подсказки) стирает его целиком: откатить счёт
@@ -1050,6 +1149,7 @@ class App:
             self.usage.reset(args[0] if args else "")
             self._reset_buf()
             self.keyed = ""
+            self.inword = None
             self.need_check = True
             self.pending_reload = False
         elif kind == "dismiss":
@@ -1088,6 +1188,7 @@ class App:
         self.buf = text[-BUF_MAX:]
         self.anchor = None
         self.hold = None
+        self.recent = None     # прежние состояния к новому тексту не относятся
         self.history.clear()
 
     def _accept(self, word: bool = False, vk: int = VK_TAB, sid: int | None = None):
@@ -1557,6 +1658,8 @@ class App:
         """
         reload, self.pending_reload = self.pending_reload, False
         self.sync_due = False
+        if not reload and time.perf_counter() < getattr(self, "settle_until", 0.0):
+            return  # терминал ещё перерисовывает замену: старый текст поля испортил бы буфер
         if not self.sync_ok or self.password or self.blocked or not self.shared.enabled:
             return
         field = self.caret.text_before_caret(self.cfg.context_read_chars if reload else SYNC_CHARS)
@@ -1576,6 +1679,8 @@ class App:
         if field_agrees(self.buf, field, lag, ahead=lag):
             self.sync_miss = 0
             return
+        if self._field_stale(field):
+            return  # поле ещё показывает стёртую букву или текст до замены: сверим на следующем нажатии
         self.sync_miss += 1
         if self.sync_miss >= SYNC_GIVE_UP:
             self.sync_ok = False
@@ -1589,6 +1694,27 @@ class App:
             log.debug("  буфер %r, поле %r, полное %r", self.buf[-16:], field[-16:], full[-16:])
         self._reset_buf(field_merge(self.buf, full, self._sync_lag(), self.keyed))
         self.usage.reset("resync")
+
+    def _remember(self):
+        """Конец буфера перед изменением: поле, отставшее от набора, показывает одно из этих состояний."""
+        if getattr(self, "recent", None) is None:
+            self.recent = deque(maxlen=RECENT_MAX)
+        tail = self.buf[-SYNC_CHARS:]
+        if tail and (not self.recent or self.recent[-1][1] != tail):
+            self.recent.append((time.perf_counter(), tail))
+
+    def _field_stale(self, field: str) -> bool:
+        """Поле равно недавнему состоянию буфера. Отставание в буквах (_sync_lag) покрывает только дописанное в конец,
+        а после Backspace или замены старый текст поля началом нового не является."""
+        if len(_ws_free(field)) < 3:
+            return False  # одна-две буквы совпадут с концом старого текста и случайно
+        now = time.perf_counter()
+        return any(now - t <= FIELD_STALE_S and len(_ws_free(tail)) >= 3 and field_agrees(tail, field, 0)
+                   for t, tail in getattr(self, "recent", None) or ())
+
+    def _field_ok(self, field: str) -> bool:
+        """Поле подтверждает буфер: совпадает с ним или только отстаёт."""
+        return field_agrees(self.buf, field, self._sync_lag()) or self._field_stale(field)
 
     def _sync_lag(self) -> int:
         """На сколько символов поле может отставать от набора в этом окне."""
@@ -1614,6 +1740,8 @@ class App:
                 send_key(VK_BACK, extra=MAGIC)
             send_text(text)
         finally:
+            if erase and self.exe in TERMINAL_EXES:
+                self.settle_until = time.perf_counter() + TERMINAL_SETTLE_S
             self.shared.typing = False
             self.hook.release_held()
 

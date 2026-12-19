@@ -143,6 +143,7 @@ class Config:
     pub_min_support: int = 2
     # «ghbdtn» → «привет»: off — не трогать, suggest — плашка ⇄ и Tab, auto — исправлять самому на разделителе
     layout_mode: str = "suggest"
+    layout_inword: bool = True              # в режиме auto исправлять и посреди слова, с 4-й буквы, не дожидаясь пробела
     layout_hotkey: str = "pause"            # ручной перевод слова или выделения: pause | scroll_lock | double_shift | none
     layout_never: list[str] = field(default_factory=list)   # слова, которые не считать набранными не в той раскладке
     layout_auto_off: list[str] = field(default_factory=lambda: list(DEFAULT_AUTO_OFF))  # программы без автозамены

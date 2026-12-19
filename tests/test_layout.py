@@ -493,6 +493,32 @@ class TechTokenTest(unittest.TestCase):
     def test_plain_english_word_before_chain_stays(self):
         self.assertEqual(self.fixed("call of gjpdjybv "), "позвоним ")  # «of» без знаков может быть английским
 
+    def test_inword_auto(self):
+        """Посреди слова: с 4-й буквы, только однозначное, с короткими словами слева; верный набор не трогаем."""
+        self.assertIsNone(self.det.detect_inword("ghb"))
+        f = self.det.detect_inword("lf ghbd")
+        self.assertEqual((f.erase, f.insert, f.auto, f.closed), (7, "да прив", True, False))
+        self.assertEqual(self.det.detect_inword("d еуые").insert, "в test")
+        for text in ("ghbdtn ", "type c", "stre", "прив", "kube", "dock", "сждл"):
+            self.assertIsNone(self.det.detect_inword(text), text)
+
+    def test_inword_by_letters_when_not_in_lexicon(self):
+        """Слова нет в словаре: с 5-й буквы, если набранное на английское не похоже, а перевод похож на русское."""
+        self.assertEqual(self.det.ru.zipf("тупляет"), 0)
+        self.assertIsNone(self.det.detect_inword("negk"))
+        f = self.det.detect_inword("negkz")
+        self.assertEqual((f.erase, f.insert, f.auto, f.closed), (5, "тупля", True, False))
+        for text in ("kubectl", "nginx", "systemctl", "kwargs", "тупляю", "ывапр"):
+            for i in range(4, len(text) + 1):
+                self.assertIsNone(self.det.detect_inword(text[:i]), text[:i])
+
+    def test_inword_clean_texts_untouched(self):
+        for name in ("clean_ru", "clean_en", "hard_ru", "hard_en"):
+            path = Path(__file__).parent / "fixtures" / "layout" / f"{name}.txt"
+            for line in path.read_text(encoding="utf-8").splitlines():
+                for i in range(4, len(line) + 1):
+                    self.assertIsNone(self.det.detect_inword(line[:i]), line[:i])
+
     def test_open_word_takes_wrong_layout_chain_to_the_left(self):
         # T-154: Tab на «ghbdtn ltkf» исправляет всю цепочку, а не только последнее слово
         f = self.det.detect("ghbdtn ltkf")

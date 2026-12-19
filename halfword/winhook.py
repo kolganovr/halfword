@@ -634,6 +634,18 @@ class Hook:
         self._swallow_up.add(vk)
         return True
 
+    def hold_input(self, seq: int) -> bool:
+        """Главный поток решает посреди слова (событие seq): следующие нажатия придержать до release_held.
+        Клавишами, а не буквами: после исправления они уйдут уже в новой раскладке. False — уже идёт другая вставка."""
+        sh = self.shared
+        with self._held_lock:
+            if sh.inserting:
+                return False
+            sh.inserting = sh.gated = True
+            sh.gate_seq, sh.gate_expired = seq, False
+        self._watch_gate(seq)
+        return True
+
     def release_held(self, force: bool = False):
         """Конец вставки: повторить отложенные нажатия по порядку (пока повторяем, новые тоже откладываются).
 

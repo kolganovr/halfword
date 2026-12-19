@@ -3,6 +3,7 @@
 import json
 import queue
 import tempfile
+import time
 import unittest
 from datetime import date
 from pathlib import Path
@@ -100,7 +101,14 @@ class LayoutAppTest(unittest.TestCase):
 
     # --- помощники ---
     def type_(self, text):
+        hkl = self.hkl
         for ch in text:
+            if ch.isspace():
+                hkl = None
+            elif hkl is None:
+                hkl = self.hkl
+            elif hkl != self.hkl:    # раскладку переключили посреди слова: те же клавиши дают буквы новой
+                ch = self.det.keys.convert(ch, self.hkl == RU)
             self.field.text += ch
             self.me._handle("char", ch)
 
@@ -323,7 +331,7 @@ class LayoutAppTest(unittest.TestCase):
         self.me.caret = SimpleNamespace(is_password=lambda h: False, text_before_caret=before)
         self.me.need_check = True
         for ch in "lf vj;tim ":
-            self.type_(ch)
+            self.type_(self.det.keys.convert(ch, True) if self.hkl == RU else ch)
             self.me._sync_field()
         self.assertEqual(self.field.text, "да можешь ")
 
@@ -400,12 +408,216 @@ class LayoutAppTest(unittest.TestCase):
             self.assertTrue(self.me.buf.endswith("cvjnhb"), (lag_n, self.me.buf[-12:]))
             self.assertTrue(self.me.sync_ok, lag_n)
 
+    def _terminal(self, mode="auto"):
+        """Claude Code в терминале: перед вводом приглашение, после Enter поле пустое, а буфер помнит прошлое сообщение."""
+        self.exe_name = "windowsterminal.exe"
+        self.me = self.make(mode)
+        self.me.cfg.layout_auto_off = []
+        self.me._update_gate()
+        self.lag = 0
+        prompt = "─" * 40 + "\n❯ "
+
+        def before(n):
+            s = (prompt + self.field.text[:len(self.field.text) - self.lag]).rstrip(" ")
+            return "─" * 60 if not n or n > A.SYNC_CHARS else s[-n:]
+        self.me.caret = SimpleNamespace(is_password=lambda h: False, text_before_caret=before)
+
+    def test_terminal_first_words_after_enter_are_fixed(self):
+        """После Enter сверка сравнивала начало нового сообщения с хвостом прошлого, «чинила» буфер отстающим полем,
+        теряла буквы и выключалась: ни одно слово в чужой раскладке не исправлялось."""
+        import random
+        for inword in (False, True):
+            for seed in range(30):
+                rnd = random.Random(seed)
+                self.doCleanups()
+                self.setUp()
+                self._terminal()
+                self.me.cfg.layout_inword = inword
+                self.hkl = EN
+                for ch in "/clear":
+                    self.type_(ch)
+                    self.me._sync_field()
+                self.me._handle("enter")
+                self.field.text = ""
+                clock = [time.perf_counter()]    # 0,15 с на клавишу: иначе почти все сверки попадают в паузу после замены
+                tick = mock.patch.object(A.time, "perf_counter", lambda: clock[0])
+                tick.start()
+                self.addCleanup(tick.stop)
+                for ch in "dctv gjlfhrb yjds[ ,fyjr ":
+                    clock[0] += 0.15
+                    self.lag = min(rnd.randint(0, 4), len(self.field.text))
+                    # клавиша та же, буква — в раскладке, на которую окно уже переключили
+                    self.type_(self.det.keys.convert(ch, True) if self.hkl == RU else ch)
+                    self.lag = min(rnd.randint(0, 4), len(self.field.text))
+                    self.me._sync_field()
+                self.assertEqual(self.field.text, "всем подарки новых банок ", (inword, seed))
+                self.assertTrue(self.me.sync_ok, (inword, seed))
+
+    def test_terminal_erased_letter_still_drawn_does_not_stop_fix(self):
+        """Лишнюю букву стёрли, а терминал её ещё показывает: поле равно недавнему состоянию буфера, это отставание,
+        а не расхождение. Сверка возвращала стёртую букву в буфер, и слово после пробела не исправлялось."""
+        for at in ("sync", "decision"):      # старое поле застала сверка после буквы или само решение на пробеле
+            with self.subTest(at=at):
+                self.doCleanups()
+                self.setUp()
+                self._terminal()
+                self.me.cfg.layout_inword = False
+                self.type_("/clear")
+                self.me._sync_field()            # первая сверка после смены окна берёт текст поля целиком
+                self.me._handle("enter")
+                self.field.text = ""
+                self.type_("negkztt")
+                stale = "─" * 40 + "\n❯ negkztt"
+                live, drawn = self.me.caret.text_before_caret, [False]
+                self.me.caret.text_before_caret = lambda n: live(n) if drawn[0] else (
+                    "─" * 60 if not n or n > A.SYNC_CHARS else stale[-n:])
+                self.backspace()
+                self.type_("n")
+                if at == "sync":
+                    self.me._sync_field()
+                    self.assertTrue(self.me.buf.endswith("\nnegkztn"), self.me.buf[-12:])
+                    drawn[0] = True
+                self.type_(" ")
+                self.assertEqual(self.field.text, "тупляет ")
+                self.assertEqual(self.me.sync_miss, 0)
+
+    def test_real_divergence_after_backspace_is_still_resynced(self):
+        self._terminal()
+        self.me.cfg.layout_inword = False
+        self.type_("n")
+        self.me._sync_field()
+        self.type_("egkztt")
+        self.backspace()
+        self.field.text = "совсем другое"
+        self.me._handle("char", "е")
+        self.field.text += "е"
+        self.me._sync_field()
+        self.assertEqual(self.me.sync_miss, 1)   # такого текста в буфере не было: это не отставание
+        self.assertIn("другое", self.me.buf)
+
+    def test_inword_fixes_word_missing_from_lexicon(self):
+        self._field_caret()
+        self.type_("ye negk")
+        self.assertEqual(self.field.text, "ye negk")
+        self.type_("z")
+        self.assertEqual((self.field.text, self.switched), ("ну тупля", [(RU, False)]))
+        self.type_("ет ")                        # окно уже в русской раскладке
+        self.assertEqual(self.field.text, "ну тупляет ")
+
+    def test_inword_fix_switches_on_fourth_letter_and_backspace_restores(self):
+        self._field_caret()
+        self.type_("yt cgtib"[:6])
+        self.assertEqual((self.field.text, self.switched), ("yt cgt", []))
+        self.type_("i")
+        self.assertEqual(self.field.text, "не спеш")
+        self.assertEqual(self.me.buf, "не спеш")
+        self.assertEqual(self.switched, [(RU, False)])
+        self.me._handle("layout_undo")
+        self.assertEqual((self.field.text, self.hkl), ("yt cgti", EN))
+        self.type_("b")                          # отменённое начало больше не трогаем
+        self.assertEqual(self.field.text, "yt cgtib")
+
+    def test_inword_fix_undone_after_whole_word(self):
+        self._field_caret()
+        self.type_("g")
+        self.me._sync_field()                       # как в главном цикле: после первой буквы в новом окне читаем поле
+        self.type_("hbd")
+        self.assertEqual(self.field.text, "прив")   # исправлено именно посреди слова, а не на пробеле
+        self.type_("ет ")                           # окно уже в русской раскладке
+        self.assertEqual(self.field.text, "привет ")
+        day = self.me.stats.days[date.today().isoformat()]
+        day["layout_saved"] += 100                  # сэкономленное раньше отмена трогать не должна
+        self.undo()
+        self.assertEqual((self.field.text, self.me.buf, self.hkl), ("ghbdtn", "ghbdtn", EN))
+        self.assertEqual((day["layout_fixes"], day["layout_saved"]), (0, 100))
+
+    def test_inword_undone_start_is_not_fixed_again(self):
+        """Отменили на «cgti»: то же слово, набранное снова, до пробела не трогаем ни на 4-й букве, ни дальше."""
+        self._field_caret()
+        self.type_("yt cgti")
+        self.assertEqual(self.field.text, "не спеш")
+        self.me._handle("layout_undo")
+        self.type_(" cgtib")
+        self.assertEqual(self.field.text, "yt cgti cgtib")
+        self.type_(" ")
+        self.assertEqual(self.field.text, "yt cgti спеши ")   # целое слово после пробела решаем заново
+        self.hkl = EN
+        self.type_("ytghfd")                        # короткое «yt» из отменённого другим словам не мешает
+        self.assertTrue(self.field.text.endswith(" неправ"), self.field.text)
+
+    def test_inword_off_by_setting_and_in_suggest_mode(self):
+        for mode, inword, want in (("auto", True, "привет"), ("auto", False, "ghbdtn"), ("suggest", True, "ghbdtn")):
+            with self.subTest(mode=mode, inword=inword):
+                self.field.text, self.hkl = "", EN
+                self.me = self.make(mode)
+                self.me.cfg.layout_inword = inword
+                self._field_caret()
+                self.type_("g")
+                self.me._sync_field()
+                self.type_("hbdtn")
+                self.assertEqual(self.field.text, want)
+
+    def test_short_field_is_not_taken_for_stale(self):
+        """Одна-две буквы в поле совпадут с концом старого текста случайно: отставанием это не считаем."""
+        self.me.buf = "старый текст"
+        self.me._remember()
+        self.me.buf = "новое"
+        self.assertTrue(self.me._field_stale("текст"))
+        self.assertFalse(self.me._field_stale("ст"))
+
+    def test_inword_key_pressed_during_decision_goes_in_new_layout(self):
+        """Клавиша, нажатая, пока решаем посреди слова, придерживается и приходит уже русской буквой; ушедшая в окно
+        раньше решения замену откладывает до следующей буквы."""
+        vk = {c: 0x41 + i for i, c in enumerate("abcdefghijklmnopqrstuvwxyz")}
+        conv = self.det.keys.convert
+        chars = {EN: {v: c for c, v in vk.items()} | {0x20: " "},
+                 RU: {v: conv(c, True) for c, v in vk.items()} | {0x20: " "}}
+        for when in ("held", "ahead"):
+            with self.subTest(when=when), mock.patch.object(type(self), "REPLAY_CH", chars):
+                self.doCleanups()
+                self.setUp()
+                self._wire_hook(0, before="ну ")
+                get = self.me.caret.text_before_caret
+                fired = []
+
+                def before(n):                   # чтение поля идёт внутри решения: в этот миг нажата следующая клавиша
+                    if when == "held" and self.me.shared.gated and not fired:
+                        fired.append(1)
+                        self.deliver(vk["t"], 0)
+                    return get(n)
+                self.me.caret.text_before_caret = before
+                for ch in "ghbd":
+                    self.deliver(vk[ch], 0)
+                    if not (when == "ahead" and ch == "d"):
+                        self._pump()
+                for ch in "n" if when == "held" else "tn":
+                    self.deliver(vk[ch], 0)
+                    if ch == "n":
+                        self._pump()
+                self.deliver(0x20, 0)
+                self._pump()
+                self.assertEqual(self.field.text, "ну привет ")
+                self.assertEqual(self.me.buf, "ну привет ")
+                self.assertFalse(self.me.shared.inserting or self.me.shared.gated)
+
+    def test_tab_takes_short_word_to_the_left(self):
+        """«lf ghbdtnc»: короткое слово слева само не исправляется, но рядом с уверенным соседом Tab берёт и его."""
+        self.me = self.make("suggest")
+        self._field_caret()
+        self.type_("yt cgtib")
+        self.assertIsNotNone(self.show())
+        self.me._accept()
+        self.assertEqual(self.field.text.split()[0], "не")
+        self.assertTrue(self.field.text.startswith("не спеши"), self.field.text)
+
     def test_field_merge_keyed(self):
         # буфер испорчен, но набранное клавишами известно: дописываем к полю то, чего в нём ещё нет
         self.assertEqual(A.field_merge("──\n❯ сj", "──\n❯ сc", 12, "cvj"), "──\n❯ сcvj")
         self.assertEqual(A.field_merge("──\n❯ x", "──\n❯ сcvj", 12, "cvj"), "──\n❯ сcvj")   # поле уже всё содержит
         self.assertEqual(A.field_merge("ащк ", "for ", 12, "ащк "), "for ")                   # другая раскладка
         self.assertEqual(A.field_merge("zz", "текст поля", 12, "ab"), "текст поля")
+        # терминал срезал пробел в конце строки: между словами он остаётся
+        self.assertEqual(A.field_merge("❯ ghbj", "❯ привет", 12, "т dj"), "❯ привет dj")
 
     def test_field_merge(self):
         self.assertEqual(A.field_merge("──\n❯lf", "──\n❯ l"), "──\n❯ lf")    # поле отстало: дописали набранное
