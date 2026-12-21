@@ -478,6 +478,22 @@ async function overview() {
   }
   api("/api/layout").then(d => { layData = d; paintLayStats(); }).catch(() => { /* без блока */ });
 
+  // опечатки: короткая таблица по журналу src = "autofix", подробности на вкладке «Журнал»
+  const typoBox = h("div", {});
+  const paintTypo = d => {
+    const Q = [["Сегодня", d.periods.today], ["7 дней", d.periods.d7], ["30 дней", d.periods.d30]];
+    if (!d.periods.d30.n) { put(typoBox); return; }
+    const r = (name, f) => h("tr", {}, h("td", {}, name), Q.map(([, s]) => h("td", { class: "n" }, f(s))));
+    put(typoBox, sec("Опечатки", h("a", { href: "#usage" }, "подробнее в журнале"), h("div", { class: "scroll" }, h("table", { class: "tbl" },
+      h("thead", {}, h("tr", {}, h("th", {}, ""), Q.map(([n]) => h("th", { class: "n" }, n)))),
+      h("tbody", {},
+        r("Исправлено", s => num(s.fixed)),
+        r("Отменено Backspace", s => num(s.undone)),
+        r("Доля отмен", s => (s.fixed ? pct(s.undone / s.fixed) : "—")))))));
+  };
+  const loadTypo = () => api("/api/typo").then(paintTypo).catch(() => { /* без блока */ });
+  loadTypo();
+
   const keyRow = (k, text) => [h("span", { class: "k" }, k), h("span", {}, text)];
   put(view,
     updBanner,
@@ -488,6 +504,7 @@ async function overview() {
     sec("По дням, 30 дней", segmented(METRICS, metric, v => { metric = v; drawChart(); }, "Показатель графика"), chart),
     ov.d30.typed || ov.d30.shown ? sec("Периоды", "принято / показано", periods) : null,
     layBox,
+    typoBox,
     sec("Клавиши", "работают, пока видна подсказка", h("div", { class: "keys" },
       keyRow(acceptKey, "принять подсказку целиком"),
       keyRow(keys("Ctrl", "→"), "принять одно слово"),
@@ -497,7 +514,7 @@ async function overview() {
       ...layoutKeyRows(st.layout, keyRow))),
     diag);
   paintHero(); drawChart();
-  every(async () => { if (tab === "overview") try { Object.assign(ov, await api("/api/overview")); paintHero(); drawChart(); paintLayStats(); } catch (e) { /* ждём следующего */ } }, 15000);
+  every(async () => { if (tab === "overview") try { Object.assign(ov, await api("/api/overview")); paintHero(); drawChart(); paintLayStats(); loadTypo(); } catch (e) { /* ждём следующего */ } }, 15000);
 }
 
 // ближайший «круглый» шаг не меньше x: 1, 2, 2.5, 5 × 10^n (для целых счётчиков — не меньше 1)
