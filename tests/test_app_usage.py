@@ -180,7 +180,7 @@ class FixSuggestionTest(unittest.TestCase):
 
     def test_accept_erases_prefix_and_adds_space(self):
         calls = []
-        with mock.patch.object(A, "send_text", side_effect=lambda t: calls.append(("text", t))),                 mock.patch.object(A, "send_key", side_effect=lambda vk, **k: calls.append(("key", vk))):
+        with mock.patch.object(A, "send_text", side_effect=lambda t, **k: calls.append(("text", t))),                 mock.patch.object(A, "send_key", side_effect=lambda vk, **k: calls.append(("key", vk))):
             self._type("Скоро кротавель")
             self.me._handle("accept")
         self.assertEqual(calls, [("key", A.VK_BACK)] * len("кротавель") + [("text", "кортавель ")])
@@ -216,7 +216,7 @@ class FixSuggestionTest(unittest.TestCase):
         with mock.patch.object(A, "send_text") as st, mock.patch.object(A, "send_key"):
             self._type("Скоро Кротавель")
             self.me._handle("accept")
-        st.assert_called_once_with("Кортавель ")
+        self.assertEqual((st.call_count, st.call_args.args), (1, ("Кортавель ",)))
 
     def test_usage_logs_fix_level(self):
         with mock.patch.object(A, "send_text"), mock.patch.object(A, "send_key"):

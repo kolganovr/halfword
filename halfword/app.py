@@ -36,7 +36,7 @@ from .trainer import Trainer
 from .usage import MissWatch, Usage, layout_info, place
 from .winhook import (GATE_DELIMS, LANG_ENGLISH, LANG_RUSSIAN, MAGIC, VK_BACK, VK_RIGHT, VK_TAB, Hook, Shared,
                       focus_hkl, layout_pair, primary_lang, process_name, send_key, send_text, switch_layout,
-                      user32, window_header)
+                      user32, window_header, winmm)
 
 log = logging.getLogger("halfword")
 DEBUG = os.environ.get("HALFWORD_DEBUG") == "1"  # в лог пишется и текст подсказок — только для отладки
@@ -45,6 +45,11 @@ SHOW_DELAY_MS = 20     # потом уточняем позицию, когда 
 SAVE_EVERY_S = 120
 BUF_MAX = 2000
 SYNC_CHARS = 64        # сколько текста поля сверять с концом буфера после нажатия
+# темп вставки по программам: (пауза после каждого Backspace, пауза после стирания, пауза между буквами), с.
+# Новый Блокнот (WinUI) при быстром стирании пачкой путает следующие юникод-нажатия: начало слова заменяется
+# повтором одного символа или пробелами. Стенд Документация: 0 искажений из 120 слов на этих паузах, 8-16 из 20 на
+# прежних (Backspace без пауз, 2 мс между буквами).
+INSERT_PACE = {"notepad.exe": (0.005, 0.02, 0.015)}
 SYNC_LAG = 3           # поле может отставать от буфера на столько символов (приложение ещё не вставило)
 TERMINAL_LAG = 12      # в терминале (Claude Code рисует ввод сам) поле отстаёт сильнее: до 5–6 символов на быстром наборе (T-108)
 TERMINAL_EXES = {"windowsterminal.exe", "conhost.exe", "openconsole.exe", "wezterm-gui.exe", "alacritty.exe", "mintty.exe"}
@@ -599,13 +604,20 @@ class App:
         if self._end() - 1 - len(word) < getattr(self, "layout_floor", 0):
             return  # отменённое не трогаем
         fx = self.corrector.correct(word, ctx, start)
+        dev = getattr(self.cfg, "typo_dev_log", False)
+        if dev:
+            self._dev(self._dev_decision(word, ctx, start, fx))
         if fx is None or not fx.word:
             return
         field = self.caret.text_before_caret(len(word) + 1 + SYNC_LAG + 1)
         if field and not self._field_ok(field):
             log.debug("автоисправление пропущено: поле не совпадает с буфером")
+            if dev:
+                self._dev({"ev": "skip", "typed": word, "why": "field"})
             return
         if self.shared.gate_expired or self._typed_ahead():
+            if dev:
+                self._dev({"ev": "skip", "typed": word, "why": "late"})
             return
         cyr = any("а" <= c <= "я" or c == "ё" for c in fx.word.lower())
         fix = LayoutFix(erase=len(word) + 1, insert=fx.word + ch, original=word + ch, to_cyr=cyr, words=1,
@@ -630,6 +642,37 @@ class App:
         self._insert(fix.insert, erase=fix.erase)
         log.debug("автоисправление опечатки (%s правки)", fx.edits)
 
+    def _dev_decision(self, word: str, ctx: list[str], start: bool, fx) -> dict:
+        """Запись журнала разработчика о закрытом слове: что набрано и почему исправлено или оставлено."""
+        corr = self.corrector
+        rec = {"ev": "word", "typed": word, "ctx": ctx[-2:], "start": start}
+        if fx is None:
+            low = word.lower()
+            rec["why"] = "skip" if not corr.correctable(word) else "known" if corr.known(low) else "no_cands"
+            return rec
+        if fx.word:
+            why = "fix"
+        elif fx.score < corr.p.margin:
+            why = "keep"
+        else:
+            why = "ambiguous"
+        rec.update(why=why, fix=fx.word, score=round(fx.score, 2), gap=round(fx.gap, 2), cost=round(fx.cost, 2),
+                   edits=fx.edits, cands=fx.candidates[:3])
+        return rec
+
+    def _dev(self, rec: dict):
+        """Режим разработчика (typo_dev_log): журнал решений исправителя с текстом слов, DEV_DIR/typo-ДАТА.jsonl.
+        Только при явном включении; обычный журнал usage.jsonl текста не содержит."""
+        if not getattr(self.cfg, "typo_dev_log", False):
+            return
+        try:
+            C.DEV_DIR.mkdir(parents=True, exist_ok=True)
+            row = {"t": round(time.time(), 2), "app": self.exe, **rec}
+            with (C.DEV_DIR / time.strftime("typo-%Y-%m-%d.jsonl")).open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
+            log.exception("не записал журнал разработчика")
+
     def _typo_undone(self, u: dict):
         """Отмена автоисправления: набранное слово — настоящее. Учим его (с полным весом, без испытательного
         срока), вторая отмена того же слова — в исключения typo_never."""
@@ -644,6 +687,7 @@ class App:
         if trial is not None:
             trial(word)
         self.usage.typo_done("undone", len(word), self.exe)
+        self._dev({"ev": "undone", "typed": word})
         if not u.get("trusted", True):
             return
         key = self._reject_key("typo " + word)
@@ -1886,10 +1930,24 @@ class App:
         """
         self.shared.inserting = self.shared.typing = True
         self.keyed = ""  # дальше в поле наша вставка, а не набранное клавишами
+        bs_gap, settle, ch_gap = INSERT_PACE.get(self.exe or "", (0.0, 0.0, 0.002))
         try:
-            for _ in range(erase):
-                send_key(VK_BACK, extra=MAGIC)
-            send_text(text)
+            if erase and (bs_gap or settle):
+                winmm.timeBeginPeriod(1)  # sleep с точностью 1 мс, а не тик таймера ~15.6 мс
+                try:
+                    for _ in range(erase):
+                        send_key(VK_BACK, extra=MAGIC)
+                        time.sleep(bs_gap)
+                    time.sleep(settle)
+                finally:
+                    winmm.timeEndPeriod(1)
+            else:
+                for _ in range(erase):
+                    send_key(VK_BACK, extra=MAGIC)
+            if (self.exe or "") in INSERT_PACE:
+                send_text(text, gap_s=ch_gap)
+            else:
+                send_text(text)
         finally:
             if erase and self.exe in TERMINAL_EXES:
                 self.settle_until = time.perf_counter() + TERMINAL_SETTLE_S

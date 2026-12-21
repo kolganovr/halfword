@@ -12,6 +12,7 @@ USER_MODEL = DATA_DIR / "user_model.json"
 CONFIG_FILE = DATA_DIR / "config.json"
 STATS_FILE = DATA_DIR / "stats.json"
 USAGE_FILE = DATA_DIR / "usage.jsonl"  # журнал подсказок без текста
+DEV_DIR = DATA_DIR / "dev"  # режим разработчика: журнал автоисправления с текстом слов (typo_dev_log)
 LAYOUT_STATE_FILE = DATA_DIR / "layout_state.json"  # сколько раз отменяли исправление раскладки для слова
 PREDICTOR_KEYS = ("min_conf_word", "min_conf_next", "min_support", "short_penalty", "max_extra_words", "min_conf_extra",
                   "levels_off", "tri_min_conf", "ev_prior")
@@ -152,6 +153,7 @@ class Config:
     # опечатка в законченном слове («напсиал » → «написал »): off — не трогать, auto — исправлять на разделителе
     typo_mode: str = "off"
     typo_never: list[str] = field(default_factory=list)     # слова, которые не исправлять (вторая отмена автозамены)
+    typo_dev_log: bool = False      # режим разработчика: каждое закрытое слово и решение исправителя с текстом в DEV_DIR
     snippets: dict[str, str] = field(default_factory=dict)  # свои сокращения: «спс» → «спасибо»
     banned_words: list[str] = field(default_factory=list)   # не подсказывать эти слова
     # обучение

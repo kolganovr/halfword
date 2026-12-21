@@ -266,6 +266,41 @@ class AppTypoTest(unittest.TestCase):
         self.type_("напсиал ")
         self.assertTrue(self.field.text.endswith("напсиал "))
 
+    def test_notepad_insert_paced(self):
+        """Блокнот: Backspace стирания с паузами и пауза перед вставкой, буквы с паузой 15 мс (иначе WinUI путает
+        символы); в других программах стирание пачкой, как раньше."""
+        sleeps = []
+        with mock.patch.object(A.time, "sleep", sleeps.append), mock.patch.object(A, "winmm", mock.Mock()):
+            gaps = []
+            with mock.patch.object(A, "send_text", lambda t, gap_s=None: (gaps.append(gap_s), self.field.send(t))):
+                self.me.exe = "notepad.exe"
+                self.me._insert("написал ", erase=3)
+                self.me.exe = "telegram.exe"
+                self.me._insert("x", erase=2)
+        bs, settle, ch = A.INSERT_PACE["notepad.exe"]
+        self.assertEqual(sleeps, [bs] * 3 + [settle])
+        self.assertEqual(gaps, [ch, None])
+
+    def test_dev_log_only_when_enabled(self):
+        """Режим разработчика: без флага журнал не пишется, с флагом — каждое закрытое слово с решением и отмена."""
+        dev = Path(self.tmp.name) / "dev"
+        with mock.patch.object(C, "DEV_DIR", dev):
+            self.type_("он напсиал ")
+            self.assertFalse(dev.exists())
+            self.me._handle("layout_undo")
+            self.me.cfg.typo_dev_log = True
+            self.type_(" потом напсиал ")
+            self.me._handle("layout_undo")
+            self.me._handle("layout_undo")
+            rows = [json.loads(s) for f in dev.glob("typo-*.jsonl") for s in f.read_text(encoding="utf-8").splitlines()]
+        words = [r for r in rows if r["ev"] == "word"]
+        # пробел после отмены закрывает слово перед ним ещё раз
+        self.assertEqual([r["typed"] for r in words], ["написал", "потом", "напсиал"])
+        self.assertEqual(words[1]["why"], "known")
+        self.assertEqual((words[2]["why"], words[2]["fix"]), ("fix", "написал"))
+        self.assertEqual(words[2]["ctx"][-1], "потом")
+        self.assertEqual([r["typed"] for r in rows if r["ev"] == "undone"], ["напсиал"])
+
     def test_own_word_known_after_trial(self):
         """Своё слово, похожее на опечатку, становится своим после наборов в три разных дня."""
         u = self.me.predictor.user

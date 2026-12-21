@@ -148,7 +148,7 @@ class AppFixesTest(unittest.TestCase):
         me.suggestion = Suggestion("кумент сегодня", "документ", .9, "llm")  # сменилась после нажатия
         with mock.patch.object(A, "send_text") as st:
             me._handle("accept", W.VK_TAB, 3)
-        st.assert_called_once_with("кумент ")
+        self.assertEqual((st.call_count, st.call_args.args), (1, ("кумент ",)))
 
     def test_overlay_gets_typed_part_of_word(self):
         me = self.me
@@ -289,12 +289,12 @@ class CtrlDuringInsertTest(unittest.TestCase):
                                       restore_ctrl=lambda held: order.append(("down", held)))
             me._append("и")
             me.suggestion = Suggestion("и ещё", "", .9, "long")
-            with mock.patch.object(A, "send_text", lambda t: order.append("text")):
+            with mock.patch.object(A, "send_text", lambda t, **k: order.append("text")):
                 me._handle("accept_word")
             self.assertEqual(order, ["up", "text", ("down", [W.VK_LCONTROL])])
             order.clear()
             me.suggestion = Suggestion("слово", "", .9, "tri")
-            with mock.patch.object(A, "send_text", lambda t: order.append("text")):
+            with mock.patch.object(A, "send_text", lambda t, **k: order.append("text")):
                 me._handle("accept")  # Tab: Ctrl не трогаем
             self.assertEqual(order[0], "text")
 
