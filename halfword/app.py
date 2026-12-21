@@ -571,9 +571,18 @@ class App:
     def _set_corrector(self, corr):
         self.corrector, self._typo_loading = corr, False
         corr.extra = self._typo_known
+        corr.context_cands = self._typo_likely
         self.predictor.user.suspect = self._typo_suspect
         self._update_gate()
         log.info("исправитель опечаток готов")
+
+    def _typo_likely(self, ctx: list[str]) -> list[str]:
+        """Вероятные следующие слова по двум предыдущим (кандидаты исправителю, Params.ctx_cands)."""
+        if not ctx:
+            return []
+        n = self.corrector.p.ctx_n if self.corrector is not None else 200
+        dist, _support, _g3 = self.predictor._dist(ctx[-2] if len(ctx) > 1 else "", ctx[-1], "", top=n)
+        return [w for w, _p in dist[:n]]
 
     def _typo_suspect(self, w: str) -> bool:
         """Новое слово похоже на опечатку: исправитель без контекста заменил бы его (тогда испытательный срок)."""

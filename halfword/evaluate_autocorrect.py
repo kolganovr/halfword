@@ -3,7 +3,7 @@
 
 Источники пар: файлы TSV (id, предложение) — чистый и испорченный с теми же id (--pairs "чистый|испорченный", можно
 несколько), и синтетический шум halfword.noise по открытому корпусу стенда (--noise доля, --seeds N).
-Запуск: python -m halfword.evaluate_autocorrect [--pairs "a.tsv|b.tsv" ...] [--noise 0.15] [--seeds 3] [--set k=v ...]
+Запуск: python -m halfword.evaluate_autocorrect [--pairs "a.tsv|b.tsv" ...] [--noise 0.15] [--vibe light medium heavy] [--seeds 3] [--set k=v ...]
 """
 from __future__ import annotations
 
@@ -78,6 +78,124 @@ def noise_pairs(sents: list[str], rate: float, seed: int) -> list[tuple[str, str
             bad = bad[:pos] + t + bad[pos + len(w):]
         out.append((s, bad))
     return out
+
+
+def vibe_pairs(sents: list[str], level: str, seed: int) -> list[tuple[str, str]]:
+    return [(s, noise.vibe(s, level, seed=seed * 100003 + i)) for i, s in enumerate(sents)]
+
+
+def norm(w: str) -> str:
+    return w.lower().replace("ё", "е")
+
+
+def simulate(bad: str, corr) -> tuple[str, list[tuple[str, str]], list[float]]:
+    """Прогоняет текст слева направо через исправитель, подавая в контекст уже исправленные слова."""
+    starts = sentence_starts(bad)
+    ctx: list[str] = []
+    pairs: list[tuple[str, str]] = []
+    times_ms: list[float] = []
+    parts: list[str] = []
+    prev_end = 0
+    for i, m in enumerate(TOK_RE.finditer(bad)):
+        tok = m.group()
+        t = time.perf_counter()
+        fx = corr.correct(tok, list(ctx), start=starts[i])
+        times_ms.append((time.perf_counter() - t) * 1000)
+        out = fx.word if fx and fx.word else tok
+        parts.append(bad[prev_end:m.start()])
+        parts.append(out)
+        prev_end = m.end()
+        pairs.append((tok, out))
+        ctx.append(out.lower())
+    parts.append(bad[prev_end:])
+    return "".join(parts), pairs, times_ms
+
+
+def _typo_stats(c: Counter) -> dict:
+    n = c["fixed"] + c["wrong"] + c["missed"]
+    return {
+        "n": n,
+        "fixed%": round(100 * c["fixed"] / max(n, 1), 1),
+        "wrong%": round(100 * c["wrong"] / max(n, 1), 1),
+        "missed%": round(100 * c["missed"] / max(n, 1), 1),
+    }
+
+
+def run_text(pairs, corr) -> dict:
+    """Оценка исправителя на целых текстах: точность до/после, опечатки по длине слова, ложные замены и пробелы."""
+    clean_total = 0
+    eq_before = 0
+    eq_after = 0
+    clean_words = 0
+    false = 0
+    typo_tot: Counter = Counter()
+    by_len: dict[str, Counter] = {b: Counter() for b in ("<=6", "7-9", "10+")}
+    space_n = 0
+    space_fixed = 0
+    t_ms: list[float] = []
+
+    for clean, bad in pairs:
+        ct = TOK_RE.findall(clean)
+        out_text, tok_pairs, times = simulate(bad, corr)
+        t_ms.extend(times)
+        bt = [typed for typed, _ in tok_pairs]
+        ot = TOK_RE.findall(out_text)
+        cn = [norm(w) for w in ct]
+        bn = [norm(w) for w in bt]
+        on = [norm(w) for w in ot]
+        clean_total += len(cn)
+
+        sm_out = difflib.SequenceMatcher(a=cn, b=on, autojunk=False)
+        out_eq: set[int] = set()
+        for op, a0, a1, _b0, _b1 in sm_out.get_opcodes():
+            if op == "equal":
+                out_eq.update(range(a0, a1))
+        eq_after += len(out_eq)
+
+        sm_bad = difflib.SequenceMatcher(a=cn, b=bn, autojunk=False)
+        for op, a0, a1, b0, b1 in sm_bad.get_opcodes():
+            if op == "equal":
+                eq_before += a1 - a0
+                for k in range(b1 - b0):
+                    typed, out = tok_pairs[b0 + k]
+                    clean_words += 1
+                    if out != typed:
+                        false += 1
+            elif op == "replace" and a1 - a0 == b1 - b0:
+                for k in range(a1 - a0):
+                    c = ct[a0 + k]
+                    typed, out = tok_pairs[b0 + k]
+                    bkt = "<=6" if len(c) <= 6 else ("7-9" if len(c) <= 9 else "10+")
+                    if out == typed:
+                        res = "missed"
+                    elif norm(out) == norm(c):
+                        res = "fixed"
+                    else:
+                        res = "wrong"
+                    typo_tot[res] += 1
+                    by_len[bkt][res] += 1
+            else:
+                space_n += a1 - a0
+                space_fixed += sum(1 for i in range(a0, a1) if i in out_eq)
+
+    t_ms.sort()
+    acc_before = round(100 * eq_before / max(clean_total, 1), 1)
+    acc_after = round(100 * eq_after / max(clean_total, 1), 1)
+    return {
+        "acc_before": acc_before,
+        "acc_after": acc_after,
+        "delta": round(acc_after - acc_before, 1),
+        "clean_tokens": clean_total,
+        "typo": _typo_stats(typo_tot),
+        "by_len": {b: _typo_stats(by_len[b]) for b in ("<=6", "7-9", "10+")},
+        "false_per_1000": round(1000 * false / max(clean_words, 1), 2),
+        "clean_words": clean_words,
+        "false": false,
+        "space_n": space_n,
+        "space_fixed%": round(100 * space_fixed / max(space_n, 1), 1),
+        "p50_ms": round(t_ms[len(t_ms) // 2], 2) if t_ms else 0,
+        "p95_ms": round(t_ms[int(len(t_ms) * 0.95)], 2) if t_ms else 0,
+    }
 
 
 def run(pairs, corr: AC.Corrector) -> dict:
@@ -173,6 +291,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--pairs", nargs="*", default=[])
     ap.add_argument("--noise", type=float, default=0.15)
+    ap.add_argument("--vibe", choices=tuple(noise.VIBE), nargs="*", default=[])
     ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--sents", type=int, default=1500)
     ap.add_argument("--set", nargs="*", default=[])
@@ -185,7 +304,8 @@ def main(argv=None):
     p = AC.Params()
     for kv in a.set:
         k, v = kv.split("=")
-        setattr(p, k, type(getattr(p, k))(v))
+        cur = getattr(p, k)
+        setattr(p, k, v.lower() in ("1", "true", "yes", "on") if isinstance(cur, bool) else type(cur)(v))
     corr = make_corrector(p, pub=not a.no_pub, use_lm=not a.no_lm)
     t = time.time()
     corr.index()
@@ -193,17 +313,28 @@ def main(argv=None):
     sets = {}
     for spec in a.pairs:
         sets[Path(spec.split("|")[-1]).stem] = load_pairs(spec)
-    if a.noise > 0 and a.seeds:
+    sents = None
+    if (a.noise > 0 or a.vibe) and a.seeds:
         sents = open_sentences()
         random.Random(11).shuffle(sents)
         sents = sents[-a.sents:]
+    if a.noise > 0 and sents is not None:
         for s in range(1, a.seeds + 1):
             sets[f"noise_s{s}"] = noise_pairs(sents, a.noise, s)
+    vibe_sets = {}
+    if a.vibe and sents is not None:
+        for level in a.vibe:
+            for s in range(1, a.seeds + 1):
+                vibe_sets[f"vibe_{level}_s{s}"] = vibe_pairs(sents, level, s)
     out = {}
     for name, pairs in sets.items():
         r = run(pairs, corr)
         if not a.examples:
             r.pop("examples")
+        out[name] = r
+        print(name, json.dumps(r, ensure_ascii=False))
+    for name, pairs in vibe_sets.items():
+        r = run_text(pairs, corr)
         out[name] = r
         print(name, json.dumps(r, ensure_ascii=False))
     return out

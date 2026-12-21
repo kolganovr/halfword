@@ -9,6 +9,8 @@ from __future__ import annotations
 import random
 import re
 
+from . import typo
+
 SEED = 1
 MIN_LEN = 3                  # короче слова не портим
 TWO_ERRORS = 0.15            # доля испорченных слов с двумя ошибками
@@ -111,3 +113,132 @@ def plan(text: str, rate: float, seed: int = SEED) -> dict[int, tuple[str, str]]
         if bad != w:
             out[s] = (w, bad)
     return out
+
+
+BOTTOM_RU = frozenset("ячсмитьбю")
+
+VIBE: dict[str, dict[str, float]] = {
+    "light": {
+        "sigma": 0.20,
+        "omit": 0.02,
+        "swap": 0.01,
+        "double": 0.005,
+        "space_lost": 0.01,
+        "space_in": 0.005,
+        "bottom_space": 0.003,
+    },
+    "medium": {
+        "sigma": 0.24,
+        "omit": 0.03,
+        "swap": 0.015,
+        "double": 0.005,
+        "space_lost": 0.02,
+        "space_in": 0.01,
+        "bottom_space": 0.005,
+    },
+    "heavy": {
+        "sigma": 0.28,
+        "omit": 0.05,
+        "swap": 0.02,
+        "double": 0.005,
+        "space_lost": 0.03,
+        "space_in": 0.015,
+        "bottom_space": 0.008,
+    },
+}
+
+
+def _layout_table() -> tuple[dict[str, str], dict[str, list[tuple[str, float, float]]]]:
+    pos = typo._key_pos()
+    key_lang: dict[str, str] = {}
+    layouts: dict[str, list[tuple[str, float, float]]] = {}
+    for lang, rows in typo.ROWS.items():
+        items: list[tuple[str, float, float]] = []
+        for row in rows:
+            for ch in row:
+                key_lang[ch] = lang
+                x, y = pos[ch]
+                items.append((ch, x, y))
+        layouts[lang] = items
+    return key_lang, layouts
+
+
+def _vibe_word(word: str, p: dict[str, float], rng: random.Random,
+               pos: dict[str, tuple[float, float]],
+               key_lang: dict[str, str],
+               layouts: dict[str, list[tuple[str, float, float]]]) -> str:
+    sigma = p["sigma"]
+    shifted: list[str] = []
+    for ch in word:
+        low = ch.lower()
+        lang = key_lang.get(low)
+        if lang is None:
+            shifted.append(ch)
+            continue
+        x, y = pos[low]
+        tx = x + rng.gauss(0.0, sigma)
+        ty = y + rng.gauss(0.0, sigma)
+        best = min(layouts[lang], key=lambda item: (item[1] - tx) ** 2 + (item[2] - ty) ** 2)[0]
+        shifted.append(best.upper() if ch.isupper() else best)
+
+    out: list[str] = []
+    p_omit = p["omit"]
+    p_swap = p["swap"]
+    p_double = p["double"]
+    p_bottom = p["bottom_space"]
+    n = len(shifted)
+    i = 0
+    while i < n:
+        u = rng.random()
+        if u < p_omit:
+            i += 1
+            continue
+        u -= p_omit
+        if u < p_swap:
+            if i + 1 < n:
+                out.append(shifted[i + 1])
+                out.append(shifted[i])
+                i += 2
+                continue
+            out.append(shifted[i])
+            i += 1
+            continue
+        u -= p_swap
+        if u < p_double:
+            out.append(shifted[i])
+            out.append(shifted[i])
+            i += 1
+            continue
+        u -= p_double
+        if u < p_bottom and word[i].lower() in BOTTOM_RU:
+            out.append(" ")
+            i += 1
+            continue
+        out.append(shifted[i])
+        i += 1
+
+    res = "".join(out)
+    if len(res) >= 6 and rng.random() < p["space_in"]:
+        cut = rng.randrange(1, len(res))
+        res = res[:cut] + " " + res[cut:]
+    return res
+
+
+def vibe(text: str, level: str = "medium", seed: int = SEED) -> str:
+    """Имитация быстрого слепого набора на физической клавиатуре: смещение клавиш, пропуски, перестановки, пробелы."""
+    p = VIBE[level]
+    rng = random.Random(seed)
+    pos = typo._key_pos()
+    key_lang, layouts = _layout_table()
+    parts: list[str] = []
+    prev_end = 0
+    for idx, m in enumerate(WORD_RE.finditer(text)):
+        gap = text[prev_end:m.start()]
+        if idx > 0 and gap == " " and rng.random() < p["space_lost"]:
+            pass
+        else:
+            parts.append(gap)
+        parts.append(_vibe_word(m.group(), p, rng, pos, key_lang, layouts))
+        prev_end = m.end()
+    parts.append(text[prev_end:])
+    return "".join(parts)

@@ -14,12 +14,15 @@ import zlib
 from array import array
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Iterable
 
 from . import typo
 
 LN10 = math.log(10)
+_RU_KEYS = frozenset("".join(typo.ROWS["ru"]))
+_EN_KEYS = frozenset("".join(typo.ROWS["en"]))
 WORD_OK_RE = re.compile(r"[а-яёa-z]+")
 LAST_WORD_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*$")
 CTX_WORD_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
@@ -64,6 +67,24 @@ class Params:
     min_cand_zipf: float = 1.0  # кандидат не реже (Zipf)
     morph_zipf: float = 1.0   # частота (Zipf) для слова, которое знает только морфословарь
     morph_keep: float = 6.0   # набранное слово есть в морфословаре: "оставить" = его вероятность + столько
+    geo: bool = False          # цена промаха по расстоянию между клавишами
+    near_a: float = 2.7        # цена замены = near_a + near_b * расстояние (в ширинах клавиши), не выше sub
+    near_b: float = 1.0
+    extra_a: float = 4.0       # лишняя буква = extra_a + near_b * расстояние до соседней набранной, не выше extra
+    name_strict: bool = False  # слово с большой буквы не в начале: исправлять только дешёвую и уверенную правку
+    name_max_cost: float = 4.0
+    name_margin: float = 3.0
+    long_edits: bool = False   # длинные слова: кандидаты в 3-4 правки, если промахи по соседним клавишам
+    three_len: int = 7         # 3 правки у набранных слов не короче
+    four_len: int = 10         # 4 правки у набранных слов не короче
+    four_variants: int = 150   # предел вариантов второго уровня для 4 правок
+    budget_a: float = 2.0      # предел цены правок = budget_a + budget_b * длина набранного
+    budget_b: float = 1.2
+    far_max: int = 40          # дальних кандидатов (3-4 правки) оценивать не больше
+    ctx_cands: bool = True     # кандидаты от предсказателя по контексту
+    ctx_n: int = 200           # сколько вероятных слов брать
+    ctx_bonus: float = 2.0     # прибавка к оценке кандидата, который предсказатель считает вероятным
+    ctx_len_diff: int = 3      # длина кандидата отличается от набранного не больше
 
 
 @dataclass
@@ -75,6 +96,17 @@ class Fix:
     cost: float               # цена правок
     edits: int
     candidates: list = field(default_factory=list)  # [(слово, оценка)], лучшие первыми
+
+
+@lru_cache(maxsize=None)
+def _key_dist(a: str, b: str) -> float | None:
+    """Евклидово расстояние между клавишами одной раскладки (в ширинах клавиши) или None."""
+    if not ((a in _RU_KEYS and b in _RU_KEYS) or (a in _EN_KEYS and b in _EN_KEYS)):
+        return None
+    pos = typo._key_pos()
+    ax, ay = pos[a]
+    bx, by = pos[b]
+    return math.hypot(ax - bx, ay - by)
 
 
 def _ops(typed: str, cand: str, p: Params) -> tuple[float, int]:
@@ -94,7 +126,12 @@ def _ops(typed: str, cand: str, p: Params) -> tuple[float, int]:
                 if a == b:
                     best = (c0, k0)
                 else:
-                    best = min(best, (c0 + (p.near if b in typo.neighbors(a) else p.sub), k0 + 1))
+                    dist = _key_dist(a, b) if p.geo else None
+                    if dist is not None:
+                        w = min(p.sub, p.near_a + p.near_b * dist)
+                    else:
+                        w = p.near if b in typo.neighbors(a) else p.sub
+                    best = min(best, (c0 + w, k0 + 1))
             if i:
                 c0, k0 = d[i - 1][j]
                 best = min(best, (c0 + p.omit, k0 + 1))
@@ -105,6 +142,9 @@ def _ops(typed: str, cand: str, p: Params) -> tuple[float, int]:
                 nxt = typed[j] if j < m else ""
                 if b == prev or b == nxt:
                     w = p.double
+                elif p.geo:
+                    dists = [dt for ch in (prev, nxt) if ch and (dt := _key_dist(b, ch)) is not None]
+                    w = min(p.extra, p.extra_a + p.near_b * min(dists)) if dists else p.extra
                 elif (prev and b in typo.neighbors(prev)) or (nxt and b in typo.neighbors(nxt)):
                     w = p.extra_near
                 else:
@@ -116,6 +156,11 @@ def _ops(typed: str, cand: str, p: Params) -> tuple[float, int]:
                 best = min(best, (c0 + p.swap, k0 + 1))
             d[i][j] = best
     return d[n][m]
+
+
+def _near_subs(word: str) -> list[str]:
+    """Варианты слова с одной заменой на соседнюю клавишу в детерминированном порядке."""
+    return [word[:i] + nb + word[i + 1:] for i, ch in enumerate(word) for nb in typo.neighbors(ch)]
 
 
 def _deletes(word: str, depth: int) -> set[str]:
@@ -177,8 +222,12 @@ class DeleteIndex:
         return cls(lines[1:], keys, ids)
 
     def lookup(self, typed: str) -> set[str]:
+        return self.lookup_rests(_deletes(typed, 2))
+
+    def lookup_rests(self, rests: Iterable[str]) -> set[str]:
+        """Слова индекса, у которых среди остатков есть один из rests."""
         out = set()
-        for r in _deletes(typed, 2):
+        for r in rests:
             h = zlib.crc32(r.encode("utf-8"))
             lo = bisect_left(self.keys, h)
             hi = bisect_right(self.keys, h, lo)
@@ -192,13 +241,15 @@ class Corrector:
 
     def __init__(self, lexicons: Iterable, known: Callable[[str], float] | None = None, lm=None,
                  params: Params | None = None, never: Iterable[str] = (),
-                 is_word: Callable[[str], bool] | None = None):
+                 is_word: Callable[[str], bool] | None = None,
+                 context_cands: Callable[[list[str]], list[str]] | None = None):
         self.lexicons = tuple(lexicons)
         self.extra = known
         self.is_word = is_word    # морфословарь: слово существует (частоты не знает)
         self.lm = lm
         self.p = params or Params()
         self.never = {w.lower() for w in never}
+        self.context_cands = context_cands
         self._index: DeleteIndex | None = None
 
     # --- словари ---
@@ -256,6 +307,33 @@ class Corrector:
         out = {w for w in typo.edits1(low, letters) if self.zipf_any(w) >= self.p.min_cand_zipf}
         if len(low) >= self.p.two_len:
             out |= {w for w in self.index().lookup(low) if w != low}
+        if self.p.long_edits:
+            far: set[str] = set()
+            rests: set[str] = set()   # остатки всех вариантов вместе: у вариантов они сильно повторяются
+            if len(low) >= self.p.three_len:
+                for v in typo.near_edits1(low):
+                    rests |= _deletes(v, 2)
+            if len(low) >= self.p.four_len and self.p.four_variants > 0:
+                seen: set[str] = set()
+                for v in _near_subs(low):
+                    for v2 in _near_subs(v):
+                        if v2 == low or v2 in seen:
+                            continue
+                        seen.add(v2)
+                        rests |= _deletes(v2, 2)
+                        if len(seen) >= self.p.four_variants:
+                            break
+                    if len(seen) >= self.p.four_variants:
+                        break
+            if rests:
+                far = self.index().lookup_rests(rests - _deletes(low, 2))
+            # дальние кандидаты: первая буква та же или соседняя, длина почти та же
+            first = low[0] + typo.neighbors(low[0])
+            far = [w for w in far if w[:1] in first and abs(len(w) - len(low)) <= 2 and w not in out]
+            if len(far) > self.p.far_max:   # оценивать дорого: только самые частые
+                far = sorted(far, key=lambda w: (-self.zipf(w), w))[:self.p.far_max]
+            out |= set(far)
+            out.discard(low)
         if "ё" not in low:  # набранное без ё: "самолетом" и "самолётом" одно слово, предлагаем форму без ё
             out = {w.replace("ё", "е") for w in out}
         return out
@@ -310,19 +388,56 @@ class Corrector:
                   candidates=[(w, round(s, 2)) for s, w, *_ in scored[:5]])
         if over < self.p.margin or gap < self.p.ambiguity:
             fix.word = ""
+        if name and self.p.name_strict and (best[2] > self.p.name_max_cost or over < self.p.name_margin):
+            fix.word = ""
         return fix
 
     def rank(self, low: str, ctx: list[str]) -> list[tuple[float, str, float, int, float]]:
         """Кандидаты исправления, лучшие первыми: (оценка, слово, цена правок, число правок, prior)."""
+        p = self.p
         cands = sorted(self.candidates(low))
-        if not cands:
+        likely_set: set[str] = set()
+        extra: list[str] = []
+        if p.ctx_cands and self.context_cands is not None and ctx:
+            try:
+                likely = self.context_cands(ctx)[:p.ctx_n]
+            except Exception:
+                likely = []
+            if "ё" not in low:
+                likely = [w.replace("ё", "е") for w in likely]
+            likely_set = set(likely)
+            first = (low[0] + typo.neighbors(low[0])) if low else ""
+            cand_set = set(cands)
+            seen_extra: set[str] = set()
+            for w in likely:
+                if (w and w != low and w not in cand_set and w not in seen_extra
+                        and abs(len(w) - len(low)) <= p.ctx_len_diff
+                        and w[:1] in first):
+                    seen_extra.add(w)
+                    extra.append(w)
+        all_cands = cands + extra
+        if not all_cands:
             return []
+        n = len(low)
+        budget = p.budget_a + p.budget_b * n
+        if p.long_edits:
+            max_k = 2 if n < p.three_len else (3 if n < p.four_len else 4)
+        extra_set = set(extra)
         scored = []
-        for w, pr in zip(cands, self.prior(ctx, cands)):
-            cost, k = _ops(low, w, self.p)
-            if k > 2:
+        for w, pr in zip(all_cands, self.prior(ctx, all_cands)):
+            cost, k = _ops(low, w, p)
+            if w in extra_set:
+                if cost > budget:
+                    continue
+            elif not p.long_edits:
+                if k > 2:
+                    continue
+            elif k > max_k or (k > 2 and cost > budget):
                 continue
-            scored.append((self.p.lm_weight * pr - cost, w, cost, k, pr))
+            score = p.lm_weight * pr - cost
+            if w in likely_set:
+                score += p.ctx_bonus
+            scored.append((score, w, cost, k, pr))
         scored.sort(reverse=True)
         return scored
 

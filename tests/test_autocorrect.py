@@ -1,5 +1,6 @@
 """Автоисправление опечаток: исправитель по типам опечаток, что он не трогает, автозамена на разделителе в App
 с отменой Backspace и испытательный срок новых слов в UserModel. Слова выдуманные или общеупотребительные."""
+import difflib
 import json
 import tempfile
 import unittest
@@ -10,6 +11,8 @@ from unittest import mock
 from halfword import app as A
 from halfword import autocorrect as AC
 from halfword import config as C
+from halfword import evaluate_autocorrect as EA
+from halfword import noise
 from halfword import typo
 from halfword import winhook as W
 from halfword.model import TRIAL_WEIGHT, BaseModel, Predictor, UserModel
@@ -218,6 +221,9 @@ class AppTypoTest(unittest.TestCase):
     def rows(self, out):
         return [r for r in self.me.usage.rows if r.get("src") == "autofix" and r["out"] == out]
 
+    def test_context_candidates_come_from_predictor(self):
+        self.assertIn("написал", self.me.corrector.context_cands(["он"]))
+
     def test_fixes_on_space_and_learns_intended_word(self):
         self.type_("он напсиал ")
         self.assertEqual(self.field.text, "он написал ")
@@ -316,6 +322,284 @@ class AppTypoTest(unittest.TestCase):
         self.assertNotIn("напсиал", u.trial)
         self.type_("и напсиал ")
         self.assertEqual(self.field.text, "он написал и напсиал ")
+
+
+class _FakeCorrector:
+    def __init__(self, fixes):
+        self.fixes = fixes
+        self.calls = []
+
+    def correct(self, word, ctx, start=None):
+        self.calls.append((word, list(ctx), start))
+        repl = self.fixes.get(word)
+        return SimpleNamespace(word=repl) if repl is not None else None
+
+
+class VibeBenchTest(unittest.TestCase):
+    """Шум слепого набора vibe и стенд прогона целого текста."""
+
+    def test_vibe_deterministic(self):
+        sent = (
+            "Утренний поезд медленно подъезжал к тихой станции среди густого соснового леса, "
+            "пассажиры собирали небольшие чемоданы у широкого окна, пока проводник спокойно "
+            "проверял расписание маршрута и готовил горячий чай для дальней дороги."
+        )
+        a = noise.vibe(sent, "medium", seed=42)
+        b = noise.vibe(sent, "medium", seed=42)
+        c = noise.vibe(sent, "medium", seed=43)
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, c)
+
+    def test_vibe_heavy_corrupts_more_than_light(self):
+        words = [
+            "дерево", "камень", "облако", "дорога", "письмо", "тетрадь", "фонарь",
+            "комната", "окно", "лестница", "берег", "ветер", "огород", "мост",
+            "посуда", "книга", "тарелка", "трамвай", "вокзал", "квартал",
+        ]
+        sents = [" ".join(words[(i * 3 + j) % len(words)] for j in range(10)) for i in range(200)]
+
+        def changed_share(level: str) -> float:
+            total = 0
+            equal = 0
+            for i, s in enumerate(sents):
+                ct = EA.TOK_RE.findall(s)
+                bt = EA.TOK_RE.findall(noise.vibe(s, level, seed=100 + i))
+                total += len(ct)
+                sm = difflib.SequenceMatcher(a=ct, b=bt, autojunk=False)
+                equal += sum(a1 - a0 for op, a0, a1, _, _ in sm.get_opcodes() if op == "equal")
+            return 1.0 - equal / total
+
+        light = changed_share("light")
+        medium = changed_share("medium")
+        heavy = changed_share("heavy")
+        self.assertGreater(heavy, medium)
+        self.assertGreater(medium, light)
+
+    def test_vibe_keeps_punctuation_and_digits(self):
+        text = "Цена 25, итого: 100 (проверка)."
+        keep = lambda s: "".join(ch for ch in s if not ch.isalpha() and not ch.isspace())
+        expected = keep(text)
+        for level in ("light", "medium", "heavy"):
+            for seed in range(1, 20):
+                self.assertEqual(keep(noise.vibe(text, level, seed=seed)), expected)
+
+    def test_simulate_replaces_and_passes_corrected_ctx(self):
+        fake = _FakeCorrector({"Напсиал": "Написал"})
+        out_text, pairs, times = EA.simulate("Напсиал, 25 слов.", fake)
+        self.assertEqual(out_text, "Написал, 25 слов.")
+        self.assertEqual(pairs, [("Напсиал", "Написал"), ("слов", "слов")])
+        self.assertEqual(len(times), 2)
+        self.assertEqual(fake.calls[0], ("Напсиал", [], True))
+        self.assertEqual(fake.calls[1], ("слов", ["написал"], False))
+
+    def test_run_text_counts(self):
+        fake = _FakeCorrector({"напсиал": "написал", "дом": "том", "ошбка": "ошиба"})
+        pairs = [
+            ("он написал письмо", "он напсиал писмо"),
+            ("дом стоит рядом", "дом ошбка рядом"),
+        ]
+        r = EA.run_text(pairs, fake)
+        self.assertEqual(r["acc_before"], 50.0)
+        self.assertEqual(r["acc_after"], 50.0)
+        self.assertEqual(r["delta"], 0.0)
+        self.assertEqual(r["clean_words"], 3)
+        self.assertEqual(r["false"], 1)
+        self.assertEqual(r["false_per_1000"], 333.33)
+        self.assertEqual(r["typo"], {"n": 3, "fixed%": 33.3, "wrong%": 33.3, "missed%": 33.3})
+        self.assertEqual(r["by_len"]["<=6"], {"n": 2, "fixed%": 0.0, "wrong%": 50.0, "missed%": 50.0})
+        self.assertEqual(r["by_len"]["7-9"], {"n": 1, "fixed%": 100.0, "wrong%": 0.0, "missed%": 0.0})
+        self.assertEqual(r["by_len"]["10+"], {"n": 0, "fixed%": 0.0, "wrong%": 0.0, "missed%": 0.0})
+        self.assertEqual(r["space_n"], 0)
+        self.assertEqual(r["space_fixed%"], 0.0)
+
+
+class GeoCostTest(unittest.TestCase):
+    """Цена промаха по расстоянию между клавишами и строгий порог для слов с большой буквы."""
+
+    def test_key_dist(self):
+        self.assertEqual(AC._key_dist("ф", "ф"), 0.0)
+        self.assertEqual(AC._key_dist("a", "a"), 0.0)
+        self.assertAlmostEqual(AC._key_dist("ф", "ы"), 1.0)
+        self.assertAlmostEqual(AC._key_dist("q", "w"), 1.0)
+        self.assertIsNone(AC._key_dist("а", "a"))
+        self.assertIsNone(AC._key_dist("ё", "е"))
+
+    def test_ops_geo_and_default(self):
+        p_def = AC.Params()
+        self.assertFalse(p_def.geo)
+        self.assertEqual(AC._ops("еот", "кот", p_def), (3.7, 1))
+        self.assertEqual(AC._ops("эот", "кот", p_def), (5.9, 1))
+        self.assertEqual(AC._ops("вот", "фот", p_def), (5.9, 1))
+
+        p_geo = AC.Params(geo=True)
+        near_cost, near_k = AC._ops("ыот", "фот", p_geo)
+        mid_cost, mid_k = AC._ops("вот", "фот", p_geo)
+        far_cost, far_k = AC._ops("жот", "фот", p_geo)
+        self.assertEqual((near_k, mid_k, far_k), (1, 1, 1))
+        self.assertLess(near_cost, mid_cost)
+        self.assertLess(mid_cost, far_cost)
+        self.assertLessEqual(far_cost, p_geo.sub)
+        self.assertAlmostEqual(near_cost, 3.7)
+        self.assertAlmostEqual(mid_cost, 4.7)
+        self.assertAlmostEqual(far_cost, p_geo.sub)
+
+        extra_near, _ = AC._ops("фва", "фа", p_geo)
+        extra_mid, _ = AC._ops("квж", "кж", p_geo)
+        extra_far, _ = AC._ops("фжф", "фф", p_geo)
+        self.assertLess(extra_near, extra_mid)
+        self.assertLess(extra_mid, extra_far)
+        self.assertLessEqual(extra_far, p_geo.extra)
+
+    def test_name_strict(self):
+        self.assertFalse(AC.Params().name_strict)
+        known = lambda w: 7.0 if w == "пример" else 0.0
+        c_plain = AC.Corrector([], known=known, params=AC.Params(name_strict=False))
+        c_strict = AC.Corrector([], known=known, params=AC.Params(name_strict=True))
+
+        # Далёкая замена (цена 5.9 > name_max_cost=4.0): без флага правится, с флагом в середине предложения — нет
+        self.assertEqual(c_plain.correct("Примеж", ["это"], start=False).word, "Пример")
+        fx = c_strict.correct("Примеж", ["это"], start=False)
+        self.assertIsNotNone(fx)
+        self.assertEqual(fx.word, "")
+        self.assertEqual(c_strict.correct("Примеж", [], start=True).word, "Пример")
+
+        # Дешёвая и уверенная правка (перестановка, цена 2.0 <= 4.0) правится и при name_strict=True
+        self.assertEqual(c_strict.correct("Примре", ["это"], start=False).word, "Пример")
+
+
+class _MemLex:
+    """Простой словарь в памяти для тестов DeleteIndex и Corrector без файлов на диске."""
+
+    def __init__(self, scores: dict[str, float]):
+        self._scores = dict(scores)
+        self.sorted = sorted(scores)
+        self.z = [round(scores[w] * 100) for w in self.sorted]
+
+    def zipf(self, w: str) -> float:
+        return self._scores.get(w, 0.0)
+
+
+class LongEditsTest(unittest.TestCase):
+    """Длинные слова с 3-4 правками по соседним клавишам под флагом long_edits."""
+
+    @staticmethod
+    def _corrupt_near(word: str, positions: tuple[int, ...]) -> str:
+        chars = list(word)
+        for i in positions:
+            nb = typo.neighbors(chars[i])
+            assert nb, f"нет соседей для {chars[i]!r}"
+            chars[i] = nb[0]
+        return "".join(chars)
+
+    def test_long_word_three_near_edits(self):
+        self.assertFalse(AC.Params().long_edits)
+        word = "инструмент"
+        typed = self._corrupt_near(word, (0, 4, 8))
+        lex = _MemLex({word: 6.0})
+
+        c_off = AC.Corrector([lex], params=AC.Params(long_edits=False))
+        self.assertNotIn(word, [w for _s, w, *_ in c_off.rank(typed, [])])
+
+        c_on = AC.Corrector([lex], params=AC.Params(long_edits=True))
+        ranked = c_on.rank(typed, [])
+        self.assertTrue(ranked)
+        self.assertEqual(ranked[0][1], word)
+        self.assertEqual(ranked[0][3], 3)
+
+    def test_short_word_three_edits_not_corrected(self):
+        word = "дорога"
+        typed = self._corrupt_near(word, (0, 2, 4))
+        lex = _MemLex({word: 6.0})
+        c_on = AC.Corrector([lex], params=AC.Params(long_edits=True))
+        self.assertLess(len(typed), c_on.p.three_len)
+        self.assertEqual(c_on.rank(typed, []), [])
+        self.assertIsNone(c_on.correct(typed, []))
+
+    def test_near_subs(self):
+        word = "пример"
+        subs = AC._near_subs(word)
+        self.assertTrue(subs)
+        for v in subs:
+            self.assertEqual(len(v), len(word))
+            diffs = [(a, b) for a, b in zip(word, v) if a != b]
+            self.assertEqual(len(diffs), 1)
+            orig, repl = diffs[0]
+            self.assertIn(repl, typo.neighbors(orig))
+
+
+class CtxCandsTest(unittest.TestCase):
+    """Кандидаты от предсказателя по контексту под флагом ctx_cands."""
+
+    def test_three_near_subs_short_word_from_context(self):
+        self.assertTrue(AC.Params().ctx_cands)  # включено по замеру на стенде (T-184)
+        word = "камень"
+        typed = LongEditsTest._corrupt_near(word, (0, 2, 4))
+        lex = _MemLex({word: 6.0})
+        fake_ctx = lambda ctx: [word] if ctx and ctx[-1] == "тяжелый" else []
+
+        # 3 замены по соседним клавишам дают цену 3 * 3.7 = 11.1; для длины 6 поднимаем budget_a
+        c_off = AC.Corrector(
+            [lex],
+            params=AC.Params(ctx_cands=False, long_edits=True, budget_a=4.0),
+            context_cands=fake_ctx,
+        )
+        self.assertLess(len(typed), c_off.p.three_len)
+        self.assertNotIn(word, [w for _s, w, *_ in c_off.rank(typed, ["тяжелый"])])
+
+        c_on = AC.Corrector(
+            [lex],
+            params=AC.Params(ctx_cands=True, long_edits=True, budget_a=4.0),
+            context_cands=fake_ctx,
+        )
+        ranked = c_on.rank(typed, ["тяжелый"])
+        self.assertTrue(ranked)
+        self.assertEqual(ranked[0][1], word)
+        self.assertEqual(ranked[0][3], 3)
+
+    def test_context_exception_does_not_break_correct(self):
+        lex = _MemLex({"пример": 6.0})
+
+        def broken(ctx):
+            raise RuntimeError("context predictor failed")
+
+        c_off = AC.Corrector([lex], params=AC.Params(ctx_cands=False))
+        c_on = AC.Corrector([lex], params=AC.Params(ctx_cands=True), context_cands=broken)
+
+        fx_off = c_off.correct("примре", ["хороший"])
+        fx_on = c_on.correct("примре", ["хороший"])
+        self.assertIsNotNone(fx_off)
+        self.assertEqual(fx_off.word, "пример")
+        self.assertIsNotNone(fx_on)
+        self.assertEqual(fx_on.word, fx_off.word)
+        self.assertAlmostEqual(fx_on.score, fx_off.score)
+
+    def test_empty_ctx_skips_context_cands(self):
+        lex = _MemLex({"пример": 6.0})
+        calls = []
+
+        def recorder(ctx):
+            calls.append(list(ctx))
+            return ["пример"]
+
+        c = AC.Corrector([lex], params=AC.Params(ctx_cands=True), context_cands=recorder)
+        self.assertTrue(c.rank("примре", []))
+        self.assertEqual(calls, [])
+        c.rank("примре", ["хороший"])
+        self.assertEqual(calls, [["хороший"]])
+
+    def test_ctx_bonus_raises_likely_normal_candidate(self):
+        lex = _MemLex({"палка": 5.0, "галка": 5.0})
+        fake_ctx = lambda ctx: ["галка"] if ctx and ctx[-1] == "черная" else []
+
+        c_off = AC.Corrector([lex], params=AC.Params(ctx_cands=False), context_cands=fake_ctx)
+        ranked_off = c_off.rank("залка", ["черная"])
+        self.assertEqual([w for _s, w, *_ in ranked_off], ["палка", "галка"])
+        self.assertAlmostEqual(ranked_off[0][0], ranked_off[1][0])
+
+        c_on = AC.Corrector([lex], params=AC.Params(ctx_cands=True), context_cands=fake_ctx)
+        ranked_on = c_on.rank("залка", ["черная"])
+        self.assertEqual([w for _s, w, *_ in ranked_on], ["галка", "палка"])
+        self.assertAlmostEqual(ranked_on[0][0] - ranked_on[1][0], c_on.p.ctx_bonus)
 
 
 if __name__ == "__main__":
