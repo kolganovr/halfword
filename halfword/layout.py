@@ -44,6 +44,7 @@ TECH_SHAPES = (
 )
 # русский сленг в начале строки: «v,? gjpdjybv» → «мб, позвоним» (T-127); переводим только в кириллицу
 SLANG = frozenset("мб хз кст пжлст пж ок спс щас ща норм плз крч оч".split())
+EMAIL_LAT_RE = re.compile(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.([A-Za-z]{2,6})")
 URLISH_RE = re.compile(r"://|^www\.|@.*\.|[\\_]|\w/\w|\.(?:com|org|net|ru|io|py|js|json|md|txt|exe|html)\b", re.I)
 
 
@@ -381,6 +382,8 @@ class LayoutDetector:
         из английских слов. Латиницу (настоящие GitHub, iPhone) не трогаем — она здесь не бывает."""
         p = self.p
         body = chunk.strip(".,!?:;)»\"'…(«")
+        if chunk[:1] == "." and re.match(f"[{CYR}]", chunk[1:2]):
+            body = "." + body  # «.рудз» — «/help»: точка русской раскладки на клавише «/»
         if not body or not any(ch.isalpha() for ch in body):
             return None
         lat = self.keys.convert(body, False)
@@ -408,6 +411,16 @@ class LayoutDetector:
             w = w.lower()
             return self.ru.zipf(w) == 0 and self.known(w) == 0 and (len(w) <= 2 or self.word_score(w, True)[0] <= p.tech_own_max)
 
+        if body.startswith("."):  # /help, /compact: только команда из английских слов, не путь «/ру»
+            m = re.fullmatch(r"/([a-z][a-z0-9]*(?:[-_][a-z0-9]+)*)", lat)
+            if not m or len(m.group(1)) < 3 or not all(en_ok(x) for x in re.split(r"[-_]", m.group(1))):
+                return None
+            # «рудз» мог выучиться из прошлых таких же ошибок: в своих текстах команда должна быть заметно чаще
+            junk = ru_garbage(low) or self.ru.zipf(low) == 0 and self.known(low) * 10 <= self.known(m.group(1))
+            return "command" if junk else None
+        m = EMAIL_LAT_RE.fullmatch(lat)
+        if m and '"' in body:  # «тфьу"ьфшдюсщь» → name@mail.com: «@» в русской раскладке — это «"»
+            return "email" if m.group(1).lower() in TECH_EXT else None
         for kind, s in TECH_SHAPES:
             if s.match(lat):
                 return kind
@@ -548,8 +561,8 @@ class LayoutDetector:
         typed = set(fix.original.split())
         for w in fix.insert.split():
             core = w.strip(".,;:?!\"'()").lower()
-            if w in typed or not core or not any(ch in self.keys.lat_chars for ch in core):
-                continue
+            if w in typed or not core or not any(ch in self.keys.lat_chars for ch in core) or EMAIL_LAT_RE.fullmatch(core):
+                continue  # адрес почты по буквам на английское слово и не должен быть похож
             if self.en.zipf(core) <= 0 and self.known(core) > 0 and self._letters_score(core, False) < self.p.ru2en_personal_chars:
                 return True
         return False

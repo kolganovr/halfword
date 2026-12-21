@@ -1110,7 +1110,7 @@ class App:
             self.stats.typed()
             self.usage.char(ch)
             self._miss_char(ch)
-            if not re.match(rf"[{WORD_CH}\-'’]", ch):
+            if not re.match(rf"[{WORD_CH}\-'’@]", ch):  # «name@» — начало адреса почты, не слово (T-180)
                 self._learn(self.buf)
             self._append(ch)
             self.keyed = (self.keyed + ch)[-TERMINAL_LAG:]

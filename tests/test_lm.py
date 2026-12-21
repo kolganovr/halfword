@@ -69,6 +69,8 @@ class TokenizeTest(unittest.TestCase):
         self.assertEqual(L.WORD_RE.pattern, M.WORD_RE.pattern)
         self.assertEqual(L.SENT_SPLIT_RE.pattern, M.SENT_SPLIT_RE.pattern)
         self.assertEqual((L.BOS, L.NUM), (M.BOS, M.NUM))
+        self.assertEqual(L.doc_words("пиши на ivan.test77@mail.com. Ок"),
+                         ["<s>", "пиши", "на", "ivan.test77@mail.com", "<s>", "ок"])
 
     def test_context(self):
         self.assertEqual(L.context("Кот спит. Пёс 12 лап", "лап", False), ["<s>", "кот", "спит", "<s>", "пёс", "<num>"])

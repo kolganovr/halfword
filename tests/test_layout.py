@@ -469,6 +469,30 @@ class TechTokenTest(unittest.TestCase):
         self.assertEqual(self.fixed("константа ЬФЧ_ЫШЯУ "), "MAX_SIZE ")
         self.assertEqual(self.fixed("файл Ё.юзкщашду "), "~/.profile ")
 
+    def test_slash_command(self):
+        # T-181: «/» в русской раскладке — точка; команда в начале строки и посреди фразы
+        self.assertEqual(self.fixed(".рудз "), "/help ")
+        self.assertEqual(self.fixed(".сщьзфсе "), "/compact ")
+        self.assertEqual(self.fixed("сделай .сдуфк "), "/clear ")
+        f = self.det.detect_end(".рудз")
+        self.assertEqual((f.insert, f.erase, f.auto), ("/help", 5, True))
+        for s in ("конец .это ", "ну ...привет ", ".рф ", "сайт .ру ", "/help ", "...рудз "):
+            self.assertIsNone(self.fixed(s), s)
+
+    def test_slash_command_after_learned_mistake(self):
+        # «рудз» выучилось из прошлых таких же ошибок, а «help» в своих текстах намного чаще
+        counts = {"рудз": 5, "help": 490}
+        det = LayoutDetector(ru=self.det.ru, en=self.det.en, known=lambda w: counts.get(w, 0))
+        f = det.detect("надо открыть .рудз ")
+        self.assertEqual((f.insert, f.auto), ("/help ", True))
+
+    def test_email_in_russian_layout(self):
+        # «@» в русской раскладке — «"» (Shift+2), точка — «ю»
+        self.assertEqual(self.fixed('мой адрес шмфтюеуые77"ьфшдюсщь '), "ivan.test77@mail.com ")
+        self.assertEqual(self.fixed('ьфшд шмфт"зщыеюкг '), "mail ivan@post.ru ")
+        for s in ('он сказал"привет" ', 'шмфт"ьфшдюрфр '):
+            self.assertIsNone(self.fixed(s), s)
+
     def test_caps_gibberish(self):
         self.assertEqual(self.fixed("апи вернул ОЫЩТ "), "JSON ")
 
@@ -595,6 +619,11 @@ class PersonalLatinTest(unittest.TestCase):
     def det(self, counts):
         base = shared()
         return LayoutDetector(ru=base.ru, en=base.en, known=lambda w: counts.get(w, 0))
+
+    def test_known_email_still_auto(self):
+        det = self.det({"ivan.test77@mail.com": 3})
+        f = det.detect('мой адрес шмфтюеуые77"ьфшдюсщь ')
+        self.assertEqual((f.insert, f.auto), ("ivan.test77@mail.com ", True))
 
     def test_learned_garbage_does_not_auto_fix(self):
         det = self.det({"ivsutxrf": 2})

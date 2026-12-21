@@ -25,9 +25,14 @@ from . import rerank as RR
 from .layout import LayoutDetector, LayoutFix
 
 WORD_CH = r"0-9A-Za-zÀ-ÿА-Яа-яЁё"
-WORD_RE = re.compile(rf"[{WORD_CH}]+(?:[-'’][{WORD_CH}]+)*")
-TRAILING_WORD_RE = re.compile(rf"[{WORD_CH}]+(?:[-'’][{WORD_CH}]*)*$")
+# адрес почты — одно слово: иначе «name@mail.com» учился как «name», «mail» и после имени подсказывался домен
+_LOCAL = rf"[{WORD_CH}_+-]+(?:\.[{WORD_CH}_+-]+)*@"
+EMAIL_RE = re.compile(rf"{_LOCAL}[{WORD_CH}-]+(?:\.[{WORD_CH}-]+)+")
+_EMAIL_OPEN_RE = re.compile(rf"{_LOCAL}[{WORD_CH}.-]*$")  # недописанный адрес перед курсором
+WORD_RE = re.compile(rf"{EMAIL_RE.pattern}|[{WORD_CH}]+(?:[-'’][{WORD_CH}]+)*")
+TRAILING_WORD_RE = re.compile(rf"{_EMAIL_OPEN_RE.pattern}|[{WORD_CH}]+(?:[-'’][{WORD_CH}]*)*$")
 SENT_SPLIT_RE = re.compile(r"[.!?…\n;:]+")
+_DOT = "\x00"  # точка внутри адреса на время деления на предложения
 BOS = "<s>"
 NUM = "<num>"
 
@@ -54,8 +59,22 @@ def norm(tok: str) -> str:
     return NUM if tok.isdigit() else tok.lower()
 
 
+def _split_sents(text: str) -> list[str]:
+    """Деление на предложения, не разрывая адрес почты по точкам (и недописанный в конце)."""
+    if "@" not in text:
+        return SENT_SPLIT_RE.split(text)
+    hide = lambda m: m.group(0).replace(".", _DOT)
+    text = _EMAIL_OPEN_RE.sub(hide, EMAIL_RE.sub(hide, text))
+    return [s.replace(_DOT, ".") for s in SENT_SPLIT_RE.split(text)]
+
+
+def is_open_email(w: str) -> bool:
+    """Недописанный адрес («name@», «name@mail»): словом не учить."""
+    return "@" in w and not EMAIL_RE.fullmatch(w)
+
+
 def sentences(text: str) -> Iterable[list[str]]:
-    for sent in SENT_SPLIT_RE.split(text):
+    for sent in _split_sents(text):
         toks = [t for t in WORD_RE.findall(sent) if len(t) <= MAX_WORD_LEN]
         if toks:
             yield toks
@@ -325,7 +344,7 @@ def parse_context(text: str) -> tuple[str, str, str, bool, bool]:
     prefix — недописанное слово перед курсором (может быть пустым).
     """
     tail = text[-300:]
-    parts = SENT_SPLIT_RE.split(tail)
+    parts = _split_sents(tail)
     sent = parts[-1]
     m = TRAILING_WORD_RE.search(sent)
     prefix = m.group(0) if m else ""
@@ -950,7 +969,7 @@ class Predictor:
     def learn_from(self, text_before_sep: str) -> tuple[str, str, str] | None:
         """Вызывать, когда слово закончено (набран разделитель). → (c2, c1, слово) выученного — для unlearn."""
         c2, c1, prefix, _, _ = parse_context(text_before_sep.rstrip())
-        if prefix and not prefix.isdigit():
+        if prefix and not prefix.isdigit() and not is_open_email(prefix):
             if self.layout is not None and self.layout.is_wrong_layout(prefix):
                 return None  # «ghbdtn» вместо «привет» — не слово, учить нечего
             self.rr_hist.add(prefix.lower())
