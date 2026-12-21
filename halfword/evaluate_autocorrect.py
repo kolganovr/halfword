@@ -1,0 +1,213 @@
+"""Стенд автоисправления опечаток: пары "чистое предложение / с опечатками" -> по типам опечаток доля исправленных
+верно, неверно и пропущенных, плюс ложные замены верных слов на 1000 слов.
+
+Источники пар: файлы TSV (id, предложение) — чистый и испорченный с теми же id (--pairs "чистый|испорченный", можно
+несколько), и синтетический шум halfword.noise по открытому корпусу стенда (--noise доля, --seeds N).
+Запуск: python -m halfword.evaluate_autocorrect [--pairs "a.tsv|b.tsv" ...] [--noise 0.15] [--seeds 3] [--set k=v ...]
+"""
+from __future__ import annotations
+
+import argparse
+import difflib
+import gzip
+import json
+import random
+import re
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from . import autocorrect as AC
+from . import noise, typo
+
+TOK_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
+END_RE = re.compile(r"(^|[.!?…])[\"»)\s]*$")
+OPEN = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "bench_open_ru.tsv.gz"
+
+
+def classify(clean: str, bad: str, zipf) -> str:
+    c, b = clean.lower(), bad.lower()
+    if zipf(b) > 0:
+        return "real_word"
+    if typo.is_edit1(c, b):
+        if len(c) == len(b):
+            diff = [i for i in range(len(c)) if c[i] != b[i]]
+            if len(diff) == 2:
+                return "swap"
+            return "near" if b[diff[0]] in typo.neighbors(c[diff[0]]) else "sub"
+        if len(b) < len(c):
+            return "omit"
+        i = next((k for k in range(len(c)) if c[k] != b[k]), len(c))
+        ins = b[i]
+        if (i and b[i - 1] == ins) or (i + 1 < len(b) and b[i + 1] == ins):
+            return "double"
+        return "extra"
+    return "two+"
+
+
+def sentence_starts(text: str) -> list[bool]:
+    """Для каждого слова: начинает ли оно предложение (начало текста или перед ним . ! ? …)."""
+    return [m.start() == 0 or bool(END_RE.search(text[:m.start()])) for m in TOK_RE.finditer(text)]
+
+
+def load_pairs(spec: str) -> list[tuple[str, str]]:
+    a, b = spec.split("|", 1)
+    def read(p):
+        out = {}
+        for line in Path(p).read_text(encoding="utf-8").splitlines():
+            k, _, s = line.partition("\t")
+            if s:
+                out[k.strip()] = s.strip()
+        return out
+    A, B = read(a), read(b)
+    return [(A[k], B[k]) for k in A if k in B]
+
+
+def open_sentences() -> list[str]:
+    with gzip.open(OPEN, "rt", encoding="utf-8") as f:
+        return [line.rstrip("\n").split("\t")[-1] for line in f]
+
+
+def noise_pairs(sents: list[str], rate: float, seed: int) -> list[tuple[str, str]]:
+    out = []
+    for i, s in enumerate(sents):
+        pl = noise.plan(s, rate, seed=seed * 100003 + i)
+        bad = s
+        for pos in sorted(pl, reverse=True):
+            w, t = pl[pos]
+            bad = bad[:pos] + t + bad[pos + len(w):]
+        out.append((s, bad))
+    return out
+
+
+def run(pairs, corr: AC.Corrector) -> dict:
+    st = defaultdict(Counter)
+    words = 0
+    false = 0
+    t_ms = []
+    examples = defaultdict(list)
+    for clean, bad in pairs:
+        ct, bt = TOK_RE.findall(clean), TOK_RE.findall(bad)
+        starts = sentence_starts(clean)
+        sm = difflib.SequenceMatcher(a=[w.lower() for w in ct], b=[w.lower() for w in bt], autojunk=False)
+        ctx_all = [w.lower() for w in ct]
+        for op, a0, a1, b0, b1 in sm.get_opcodes():
+            if op == "equal":
+                for k in range(b1 - b0):
+                    w = bt[b0 + k]
+                    words += 1
+                    t = time.perf_counter()
+                    fx = corr.correct(w, ctx_all[:a0 + k], start=starts[a0 + k])
+                    t_ms.append((time.perf_counter() - t) * 1000)
+                    if fx and fx.word:
+                        false += 1
+                        if len(examples["false"]) < 30:
+                            examples["false"].append((w, fx.word))
+            elif op == "replace" and a1 - a0 == b1 - b0:
+                for k in range(a1 - a0):
+                    c, w = ct[a0 + k], bt[b0 + k]
+                    kind = classify(c, w, corr.zipf)
+                    t = time.perf_counter()
+                    fx = corr.correct(w, ctx_all[:a0 + k], start=starts[a0 + k])
+                    t_ms.append((time.perf_counter() - t) * 1000)
+                    got = fx.word if fx and fx.word else ""
+                    if not got:
+                        res = "missed"
+                    elif got.lower().replace("ё", "е") == c.lower().replace("ё", "е"):
+                        res = "fixed"
+                    else:
+                        res = "wrong"
+                    st[kind][res] += 1
+                    if res != "fixed" and kind != "real_word" and len(examples[kind]) < 12:
+                        examples[kind].append((c, w, got))
+            else:
+                st["space"]["n"] += max(a1 - a0, b1 - b0)
+    t_ms.sort()
+    tot = Counter()
+    for k, v in st.items():
+        if k not in ("real_word", "space"):
+            tot.update(v)
+    n = sum(tot.values())
+    return {
+        "nonword": {"n": n, "fixed%": round(100 * tot["fixed"] / max(n, 1), 1),
+                    "wrong%": round(100 * tot["wrong"] / max(n, 1), 1),
+                    "missed%": round(100 * tot["missed"] / max(n, 1), 1)},
+        "false_per_1000": round(1000 * false / max(words, 1), 2), "clean_words": words, "false": false,
+        "by_type": {k: dict(v) for k, v in sorted(st.items())},
+        "p50_ms": round(t_ms[len(t_ms) // 2], 2) if t_ms else 0,
+        "p95_ms": round(t_ms[int(len(t_ms) * 0.95)], 2) if t_ms else 0,
+        "examples": {k: v for k, v in examples.items()},
+    }
+
+
+def make_corrector(params: AC.Params, pub: bool = True, use_lm: bool = True, morph: bool = True) -> AC.Corrector:
+    from . import config as C
+    known = None
+    if pub:
+        try:
+            from .compact import load_base
+            base = load_base(C.pub_model_path(C.Config.load()))
+            uni = base.uni
+            import math
+            def known(w, uni=uni):
+                c = uni.get(w, 0)
+                return 1.5 + math.log10(c) if c >= params_pub_min else 0.0
+        except Exception as e:  # нет общей модели — только словари
+            print("общая модель не загрузилась:", e)
+    lmod = None
+    if use_lm:
+        from . import lm
+        lmod = lm.load()
+    is_word = None
+    if morph:
+        from . import morph as M
+        is_word = M.is_word if M.available() else None
+    return AC.Corrector(typo.default_lexicons(), known=known, lm=lmod, params=params, is_word=is_word)
+
+
+params_pub_min = 3
+
+
+def main(argv=None):
+    global params_pub_min
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pairs", nargs="*", default=[])
+    ap.add_argument("--noise", type=float, default=0.15)
+    ap.add_argument("--seeds", type=int, default=3)
+    ap.add_argument("--sents", type=int, default=1500)
+    ap.add_argument("--set", nargs="*", default=[])
+    ap.add_argument("--no-pub", action="store_true")
+    ap.add_argument("--no-lm", action="store_true")
+    ap.add_argument("--pub-min", type=int, default=3)
+    ap.add_argument("--examples", action="store_true")
+    a = ap.parse_args(argv)
+    params_pub_min = a.pub_min
+    p = AC.Params()
+    for kv in a.set:
+        k, v = kv.split("=")
+        setattr(p, k, type(getattr(p, k))(v))
+    corr = make_corrector(p, pub=not a.no_pub, use_lm=not a.no_lm)
+    t = time.time()
+    corr.index()
+    print(f"индекс двух правок: {len(corr.index().words)} слов, {len(corr.index().keys)} записей, {time.time() - t:.1f} с")
+    sets = {}
+    for spec in a.pairs:
+        sets[Path(spec.split("|")[-1]).stem] = load_pairs(spec)
+    if a.noise > 0 and a.seeds:
+        sents = open_sentences()
+        random.Random(11).shuffle(sents)
+        sents = sents[-a.sents:]
+        for s in range(1, a.seeds + 1):
+            sets[f"noise_s{s}"] = noise_pairs(sents, a.noise, s)
+    out = {}
+    for name, pairs in sets.items():
+        r = run(pairs, corr)
+        if not a.examples:
+            r.pop("examples")
+        out[name] = r
+        print(name, json.dumps(r, ensure_ascii=False))
+    return out
+
+
+if __name__ == "__main__":
+    main()

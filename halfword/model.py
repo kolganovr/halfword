@@ -17,8 +17,9 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from itertools import accumulate
+from datetime import date
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from . import morph, typo
 from . import rerank as RR
@@ -224,6 +225,10 @@ class BaseModel:
         return heapq.nlargest(k, self.vocab[lo:hi], key=self.uni.__getitem__)
 
 
+TRIAL_WEIGHT = 0.1   # вес набора слова на испытательном сроке (T-167)
+TRIAL_DAYS = 3       # столько разных дней набора — и слово своё
+
+
 class UserModel:
     """Счётчики набранного руками. Хранятся только счёты, не сырой текст."""
 
@@ -236,14 +241,52 @@ class UserModel:
         self.dirty = False
         self.version = 0  # растёт при каждой правке счётов: по нему предсказатель сбрасывает кэши
         self.changes: list[tuple[int, str | None, int]] = []  # (версия, слово, ±1); None — правка целиком
+        # испытательный срок (T-167): новое слово, похожее на опечатку, учится с весом TRIAL_WEIGHT, пока его не
+        # наберут в TRIAL_DAYS разных дней или не отменят его автоисправление; слово -> дни (порядковые номера дат)
+        self.trial: dict[str, list[int]] = {}
+        self.suspect: Callable[[str], bool] | None = None  # слово похоже на опечатку (ставит приложение)
+        self.today: Callable[[], int] = lambda: date.today().toordinal()
+
+    def _weight(self, w: str) -> float:
+        """Вес нового набора слова: полный или пробный (и учёт дня испытательного срока)."""
+        if self.suspect is None:
+            return 1.0
+        if w not in self.trial:
+            if self.uni.get(w, 0) >= 1 or not self.suspect(w):
+                return 1.0
+            self.trial[w] = []
+        days = self.trial[w]
+        d = self.today()
+        if d not in days:
+            days.append(d)
+        if len(days) >= TRIAL_DAYS:
+            self.confirm(w)
+            return 1.0
+        return TRIAL_WEIGHT
+
+    def confirm(self, word: str):
+        """Слово с испытательного срока — настоящее: накопленные пробные счёты переводятся в полные."""
+        w = norm(word)
+        if self.trial.pop(w, None) is None:
+            return
+        k = 1 / TRIAL_WEIGHT
+        if w in self.uni:
+            self.uni[w] = round(self.uni[w] * k, 3)
+        for table in (self.bi, self.tri):
+            for c in table.values():
+                if w in c:
+                    c[w] = round(c[w] * k, 3)
+        self.dirty = True
+        self._changed(w, 1)
 
     def learn(self, c2: str, c1: str, word: str):
         if len(word) > MAX_WORD_LEN:
             return
         w = norm(word)
-        self.uni[w] += 1
-        self.bi[c1][w] += 1
-        self.tri[c2 + " " + c1][w] += 1
+        inc = self._weight(w)
+        self.uni[w] += inc
+        self.bi[c1][w] += inc
+        self.tri[c2 + " " + c1][w] += inc
         if word.isdigit():
             pass
         elif word == w:
@@ -256,11 +299,12 @@ class UserModel:
     def unlearn(self, c2: str, c1: str, word: str):
         """Откатить одно learn: слово стёрли или переписали сразу после пробела."""
         w = norm(word)
+        dec = TRIAL_WEIGHT if w in self.trial else 1
         for table, key in ((self.uni, None), (self.bi, c1), (self.tri, c2 + " " + c1)):
             c = table if key is None else table.get(key)
             if c is None or w not in c:
                 continue
-            c[w] -= 1
+            c[w] = round(c[w] - dec, 3)
             if c[w] <= 0:
                 del c[w]
             if key is not None and not c:
@@ -317,7 +361,7 @@ class UserModel:
         path.parent.mkdir(parents=True, exist_ok=True)
         data = {"uni": self.uni, "bi": {k: dict(v) for k, v in self.bi.items()},
                 "tri": {k: dict(v) for k, v in self.tri.items()}, "case": self.case,
-                "decayed_at": self.decayed_at}
+                "decayed_at": self.decayed_at, "trial": self.trial}
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         tmp.replace(path)
@@ -335,6 +379,7 @@ class UserModel:
                 m.tri[k] = Counter(v)
             m.case = d.get("case", {})
             m.decayed_at = d.get("decayed_at", 0.0)
+            m.trial = {w: list(v) for w, v in d.get("trial", {}).items()}
         return m
 
 

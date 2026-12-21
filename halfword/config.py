@@ -78,6 +78,8 @@ DEFAULT_AUTO_OFF = [
     "openconsole.exe",
 ]
 LAYOUT_MODES = ("off", "suggest", "auto")
+TYPO_MODES = ("off", "auto")
+TYPO_INDEX_FILE = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".halfword" / "typo_index.bin"
 LAYOUT_HOTKEYS = ("pause", "scroll_lock", "double_shift", "none")
 
 
@@ -147,6 +149,9 @@ class Config:
     layout_hotkey: str = "pause"            # ручной перевод слова или выделения: pause | scroll_lock | double_shift | none
     layout_never: list[str] = field(default_factory=list)   # слова, которые не считать набранными не в той раскладке
     layout_auto_off: list[str] = field(default_factory=lambda: list(DEFAULT_AUTO_OFF))  # программы без автозамены
+    # опечатка в законченном слове («напсиал » → «написал »): off — не трогать, auto — исправлять на разделителе
+    typo_mode: str = "off"
+    typo_never: list[str] = field(default_factory=list)     # слова, которые не исправлять (вторая отмена автозамены)
     snippets: dict[str, str] = field(default_factory=dict)  # свои сокращения: «спс» → «спасибо»
     banned_words: list[str] = field(default_factory=list)   # не подсказывать эти слова
     # обучение
@@ -180,6 +185,9 @@ class Config:
         cfg.layout_never = [x.lower() for x in cfg.layout_never]
         if cfg.layout_mode not in LAYOUT_MODES:
             cfg.layout_mode = "suggest"
+        cfg.typo_never = [x.lower() for x in cfg.typo_never]
+        if cfg.typo_mode not in TYPO_MODES:
+            cfg.typo_mode = "off"
         if cfg.layout_hotkey not in LAYOUT_HOTKEYS:
             cfg.layout_hotkey = "pause"
         cfg._seen = asdict(cfg)

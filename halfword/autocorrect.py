@@ -1,0 +1,388 @@
+"""Автоисправление опечатки в законченном слове: набранного слова нет в словарях, а рядом (одна-две правки)
+есть слово, которое с учётом соседних слов вероятнее, чем "как набрано".
+
+Кандидаты: одна правка (замена, вставка, пропуск, перестановка) по всему словарю и две правки по частым словам
+через индекс удалений (SymSpell: у слова и у набранного стирается до двух букв, совпавшие остатки дают кандидатов).
+Оценка кандидата: вероятность слова в контексте (языковая модель, если есть, иначе частота) минус цена правок;
+цена правки зависит от её вида: перестановка, пропуск, соседняя клавиша и удвоение дешевле случайной буквы.
+"""
+from __future__ import annotations
+
+import math
+import re
+import zlib
+from array import array
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Iterable
+
+from . import typo
+
+LN10 = math.log(10)
+WORD_OK_RE = re.compile(r"[а-яёa-z]+")
+LAST_WORD_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*$")
+CTX_WORD_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
+SENT_END_RE = re.compile(r"(^|[.!?…\n])[\"»)\s]*$")
+
+
+def last_word(text: str) -> tuple[str, list[str], bool] | None:
+    """Последнее слово текста (курсор сразу за ним), слова перед ним в том же предложении (нижний регистр) и
+    начинает ли оно предложение. None — перед курсором не слово (цифры, ссылка, знак)."""
+    m = LAST_WORD_RE.search(text)
+    if m is None:
+        return None
+    before = text[:m.start()]
+    if before[-1:] and not (before[-1].isspace() or before[-1] in "\"«(—-"):
+        return None  # слово приклеено к другим знакам: адрес, путь, код
+    tail = before[-300:]
+    cut = max(tail.rfind(c) for c in ".!?…\n")
+    sent = tail[cut + 1:] if cut >= 0 else tail
+    ctx = [w.lower() for w in CTX_WORD_RE.findall(sent)]
+    start = bool(SENT_END_RE.search(before)) and not ctx
+    return m.group(0), ctx, start
+
+
+@dataclass
+class Params:
+    swap: float = 2.0         # цена перестановки соседних букв
+    omit: float = 2.5         # пропущенная буква
+    near: float = 3.7         # соседняя клавиша вместо нужной
+    double: float = 2.5       # буква напечатана дважды
+    extra_near: float = 5.0   # лишняя буква с соседней клавиши
+    sub: float = 5.9          # замена на далёкую клавишу
+    extra: float = 5.9        # лишняя далёкая буква
+    lm_weight: float = 0.7    # вес вероятности слова против цены правок
+    keep: float = -25.0       # оценка "оставить как набрано" (логарифм вероятности незнакомого слова)
+    name_keep: float = -18.0  # то же для слова с большой буквы не в начале предложения (имена)
+    margin: float = 0.0       # исправлять, если лучший кандидат выше "как набрано" на столько
+    ambiguity: float = 0.3    # и выше второго кандидата на столько (иначе неясно, что имелось в виду)
+    uni_penalty: float = 1.0  # штраф частоте, когда языковая модель слова не знает
+    min_len: int = 3          # короче слово не исправляем
+    two_len: int = 5          # две правки ищем у слов не короче
+    index_zipf: float = 3.0   # в индекс двух правок идут слова не реже (Zipf)
+    min_cand_zipf: float = 1.0  # кандидат не реже (Zipf)
+    morph_zipf: float = 1.0   # частота (Zipf) для слова, которое знает только морфословарь
+    morph_keep: float = 6.0   # набранное слово есть в морфословаре: "оставить" = его вероятность + столько
+
+
+@dataclass
+class Fix:
+    word: str                 # исправленное слово (в регистре набранного)
+    typed: str
+    score: float              # перевес над "как набрано"
+    gap: float                # перевес над вторым кандидатом
+    cost: float               # цена правок
+    edits: int
+    candidates: list = field(default_factory=list)  # [(слово, оценка)], лучшие первыми
+
+
+def _ops(typed: str, cand: str, p: Params) -> tuple[float, int]:
+    """Цена превращения задуманного cand в набранное typed (OSA-расстояние с весами) и число правок."""
+    n, m = len(cand), len(typed)
+    INF = 1e9
+    d = [[(INF, 0)] * (m + 1) for _ in range(n + 1)]
+    d[0][0] = (0.0, 0)
+    for i in range(n + 1):
+        for j in range(m + 1):
+            if i == 0 and j == 0:
+                continue
+            best = (INF, 0)
+            if i and j:
+                c0, k0 = d[i - 1][j - 1]
+                a, b = cand[i - 1], typed[j - 1]
+                if a == b:
+                    best = (c0, k0)
+                else:
+                    best = min(best, (c0 + (p.near if b in typo.neighbors(a) else p.sub), k0 + 1))
+            if i:
+                c0, k0 = d[i - 1][j]
+                best = min(best, (c0 + p.omit, k0 + 1))
+            if j:
+                c0, k0 = d[i][j - 1]
+                b = typed[j - 1]
+                prev = typed[j - 2] if j >= 2 else ""
+                nxt = typed[j] if j < m else ""
+                if b == prev or b == nxt:
+                    w = p.double
+                elif (prev and b in typo.neighbors(prev)) or (nxt and b in typo.neighbors(nxt)):
+                    w = p.extra_near
+                else:
+                    w = p.extra
+                best = min(best, (c0 + w, k0 + 1))
+            if i >= 2 and j >= 2 and cand[i - 1] == typed[j - 2] and cand[i - 2] == typed[j - 1] \
+                    and cand[i - 1] != cand[i - 2]:
+                c0, k0 = d[i - 2][j - 2]
+                best = min(best, (c0 + p.swap, k0 + 1))
+            d[i][j] = best
+    return d[n][m]
+
+
+def _deletes(word: str, depth: int) -> set[str]:
+    out = {word}
+    frontier = {word}
+    for _ in range(depth):
+        nxt = set()
+        for w in frontier:
+            for i in range(len(w)):
+                nxt.add(w[:i] + w[i + 1:])
+        out |= nxt
+        frontier = nxt
+    return out
+
+
+class DeleteIndex:
+    """Индекс удалений до двух букв для частых слов: crc32 остатка -> номер слова, в двух массивах (≈8 байт на
+    запись). Совпадение хэша не гарантирует совпадения остатка: кандидатов потом проверяет расстояние."""
+
+    def __init__(self, words: list[str], keys: array | None = None, ids: array | None = None):
+        self.words = words
+        if keys is not None and ids is not None:
+            self.keys, self.ids = keys, ids
+            return
+        packed = []  # хэш и номер слова в одном числе: вдвое меньше памяти, чем список пар
+        for k, w in enumerate(words):
+            for r in _deletes(w, 2):
+                packed.append(zlib.crc32(r.encode("utf-8")) << 32 | k)
+        packed.sort()
+        self.keys = array("I", (x >> 32 for x in packed))
+        self.ids = array("I", (x & 0xFFFFFFFF for x in packed))
+
+    def save(self, path: Path, tag: str):
+        """Кэш на диск: строка-метка (по ней проверяется, что словари те же), слова, два массива."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        with open(tmp, "wb") as f:
+            head = (tag + "\n" + "\n".join(self.words)).encode("utf-8")
+            f.write(len(head).to_bytes(8, "little") + head + len(self.keys).to_bytes(8, "little"))
+            self.keys.tofile(f)
+            self.ids.tofile(f)
+        tmp.replace(path)
+
+    @classmethod
+    def load(cls, path: Path, tag: str) -> "DeleteIndex | None":
+        """Кэш с диска или None (нет файла, другая метка, битый файл)."""
+        try:
+            with open(path, "rb") as f:
+                n = int.from_bytes(f.read(8), "little")
+                lines = f.read(n).decode("utf-8").split("\n")
+                if lines[0] != tag:
+                    return None
+                m = int.from_bytes(f.read(8), "little")
+                keys, ids = array("I"), array("I")
+                keys.fromfile(f, m)
+                ids.fromfile(f, m)
+        except (OSError, ValueError, EOFError):
+            return None
+        return cls(lines[1:], keys, ids)
+
+    def lookup(self, typed: str) -> set[str]:
+        out = set()
+        for r in _deletes(typed, 2):
+            h = zlib.crc32(r.encode("utf-8"))
+            lo = bisect_left(self.keys, h)
+            hi = bisect_right(self.keys, h, lo)
+            for i in range(lo, hi):
+                out.add(self.words[self.ids[i]])
+        return out
+
+
+class Corrector:
+    """known(w) -> частота слова в Zipf (0 — неизвестно) по всем словарям; lm — языковая модель с logp(ctx, words)."""
+
+    def __init__(self, lexicons: Iterable, known: Callable[[str], float] | None = None, lm=None,
+                 params: Params | None = None, never: Iterable[str] = (),
+                 is_word: Callable[[str], bool] | None = None):
+        self.lexicons = tuple(lexicons)
+        self.extra = known
+        self.is_word = is_word    # морфословарь: слово существует (частоты не знает)
+        self.lm = lm
+        self.p = params or Params()
+        self.never = {w.lower() for w in never}
+        self._index: DeleteIndex | None = None
+
+    # --- словари ---
+    def zipf(self, w: str) -> float:
+        z = max((lex.zipf(w) for lex in self.lexicons), default=0.0)
+        if self.extra is not None:
+            z = max(z, self.extra(w))
+        return z
+
+    def zipf_any(self, w: str) -> float:
+        """Частота слова; слово, которое знает только морфословарь, получает morph_zipf."""
+        z = self.zipf(w)
+        if z <= 0 and self.is_word is not None and self.is_word(w):
+            return self.p.morph_zipf
+        return z
+
+    def index(self, cache: Path | None = None) -> DeleteIndex:
+        """Индекс двух правок (строится ~12 с): с cache — читается с диска, если словари не менялись."""
+        if self._index is None:
+            words = []
+            for lex in self.lexicons:
+                th = round(self.p.index_zipf * 100)
+                words += [lex.sorted[i] for i in range(len(lex.sorted)) if lex.z[i] >= th]
+            words = sorted(set(words))
+            tag = f"v1 {self.p.index_zipf} {len(words)} {zlib.crc32(chr(10).join(words).encode('utf-8'))}"
+            idx = DeleteIndex.load(cache, tag) if cache is not None else None
+            if idx is None:
+                idx = DeleteIndex(words)
+                if cache is not None:
+                    try:
+                        idx.save(cache, tag)
+                    except OSError:
+                        pass
+            self._index = idx
+        return self._index
+
+    def ready(self) -> bool:
+        return self._index is not None
+
+    # --- решение ---
+    def correctable(self, word: str) -> bool:
+        """Слово вообще можно трогать: буквы одного алфавита, не капс, не короткое, не исключение."""
+        if len(word) < self.p.min_len or (len(word) > 1 and word.isupper()):
+            return False
+        low = word.lower()
+        if not all(WORD_OK_RE.fullmatch(part) for part in low.split("-")) or low in self.never:
+            return False
+        cyr = any("а" <= ch <= "я" or ch == "ё" for ch in low)
+        lat = any("a" <= ch <= "z" for ch in low)
+        return cyr != lat
+
+    def candidates(self, low: str) -> set[str]:
+        cyr = any("а" <= ch <= "я" or ch == "ё" for ch in low)
+        letters = typo.RU if cyr else typo.EN
+        out = {w for w in typo.edits1(low, letters) if self.zipf_any(w) >= self.p.min_cand_zipf}
+        if len(low) >= self.p.two_len:
+            out |= {w for w in self.index().lookup(low) if w != low}
+        if "ё" not in low:  # набранное без ё: "самолетом" и "самолётом" одно слово, предлагаем форму без ё
+            out = {w.replace("ё", "е") for w in out}
+        return out
+
+    def prior(self, ctx: list[str], words: list[str]) -> list[float]:
+        """Логарифм вероятности слова после ctx; слово без ё сравнивается и в форме с ё (берётся лучшая)."""
+        alts = [[w] + _yo_forms(w, self) for w in words]
+        flat = [x for g in alts for x in g]
+        uni = [(self.zipf_any(w) - 9) * LN10 - self.p.uni_penalty for w in flat]
+        lp = None
+        if self.lm is not None and flat:
+            try:
+                lp = []
+                while len(lp) < len(flat):  # logp берёт не больше своего предела слов за вызов
+                    got = self.lm.logp(ctx, flat[len(lp):])
+                    if not got:
+                        raise OSError("lm: пустой ответ")
+                    lp += got
+            except OSError:
+                lp = None
+        vals = uni if lp is None else [u if v <= -24.9 else max(v, u) for v, u in zip(lp, uni)]
+        out, k = [], 0
+        for g in alts:
+            out.append(max(vals[k:k + len(g)]))
+            k += len(g)
+        return out
+
+    def correct(self, word: str, ctx: list[str], start: bool | None = None) -> Fix | None:
+        """Исправление законченного слова или None. ctx — предыдущие слова (нижний регистр), как для lm;
+        start — слово начинает предложение (по умолчанию: ctx пуст). С большой буквы не в начале — скорее имя:
+        для него "оставить" оценивается не ниже name_keep."""
+        if not self.correctable(word):
+            return None
+        if start is None:
+            start = not ctx
+        name = word[:1].isupper() and not start
+        low = word.lower()
+        if self.known(low):
+            return None
+        if "-" in low:
+            return self._correct_parts(word, ctx)
+        scored = self.rank(low, ctx)
+        if not scored:
+            return None
+        best = scored[0]
+        gap = best[0] - scored[1][0] if len(scored) > 1 else 99.0
+        keep = self.keep_score(low, ctx)
+        if name:
+            keep = max(keep, self.p.name_keep)
+        over = best[0] - self.p.lm_weight * keep
+        fix = Fix(word=_recase(word, best[1]), typed=word, score=over, gap=gap, cost=best[2], edits=best[3],
+                  candidates=[(w, round(s, 2)) for s, w, *_ in scored[:5]])
+        if over < self.p.margin or gap < self.p.ambiguity:
+            fix.word = ""
+        return fix
+
+    def rank(self, low: str, ctx: list[str]) -> list[tuple[float, str, float, int, float]]:
+        """Кандидаты исправления, лучшие первыми: (оценка, слово, цена правок, число правок, prior)."""
+        cands = sorted(self.candidates(low))
+        if not cands:
+            return []
+        scored = []
+        for w, pr in zip(cands, self.prior(ctx, cands)):
+            cost, k = _ops(low, w, self.p)
+            if k > 2:
+                continue
+            scored.append((self.p.lm_weight * pr - cost, w, cost, k, pr))
+        scored.sort(reverse=True)
+        return scored
+
+    def known(self, low: str) -> bool:
+        """Слово есть в частотных словарях (у слова с дефисом: целиком или все части есть хоть в каком-то)."""
+        if "-" in low:
+            if self.zipf(low) > 0 or (self.is_word is not None and self.is_word(low)):
+                return True
+            return all(len(x) < 2 or self.zipf_any(x) > 0 for x in low.split("-"))
+        return self.zipf(low) > 0
+
+    def keep_score(self, low: str, ctx: list[str]) -> float:
+        """Оценка варианта "оставить как набрано": слово из морфословаря (редкое, но настоящее) оценивается своей
+        вероятностью, незнакомое совсем — постоянной keep."""
+        if self.is_word is not None and self.is_word(low):
+            return max(self.p.keep, self.prior(ctx, [low])[0] + self.p.morph_keep)
+        return self.p.keep
+
+    def _correct_parts(self, word: str, ctx: list[str]) -> Fix | None:
+        """Слово с дефисом: исправляется одна незнакомая часть ("что-нибуь" -> "что-нибудь")."""
+        parts = word.split("-")
+        bad = [i for i, x in enumerate(parts) if len(x) >= 2 and self.zipf_any(x.lower()) <= 0]
+        if len(bad) != 1 or len(parts) != 2:
+            return None
+        i = bad[0]
+        other = parts[1 - i].lower()
+        if other not in HYPHEN_PARTS and not any(_close(parts[i].lower(), x) for x in HYPHEN_PARTS):
+            return None  # составные слова вроде названий не трогаем: только частицы и приставка "по-"
+        sub_ctx = ctx + [x.lower() for x in parts[:i]]
+        fx = self.correct(parts[i], sub_ctx, start=True)
+        if fx is None:
+            return None
+        joined = "-".join(parts[:i] + [fx.word or parts[i]] + parts[i + 1:])
+        fx.typed = word
+        fx.word = joined if fx.word else ""
+        return fx
+
+
+HYPHEN_PARTS = frozenset(("то", "либо", "нибудь", "ка", "таки", "по", "кое"))
+
+
+def _close(a: str, b: str) -> bool:
+    """a отличается от b одной-двумя правками (для частиц через дефис: "нибуь", "ниудь")."""
+    return abs(len(a) - len(b)) <= 2 and len(b) >= 4 and _ops(a, b, Params())[1] <= 2
+
+
+def _yo_forms(w: str, corr: "Corrector") -> list[str]:
+    """Формы того же слова с ё вместо е, которые есть в словарях (для оценки слова, набранного без ё)."""
+    if "е" not in w or "ё" in w:
+        return []
+    idx = [i for i, ch in enumerate(w) if ch == "е"]
+    out = []
+    for i in idx[:4]:
+        v = w[:i] + "ё" + w[i + 1:]
+        if corr.zipf(v) > 0:
+            out.append(v)
+    return out
+
+
+def _recase(typed: str, word: str) -> str:
+    if typed[:1].isupper():
+        return word[:1].upper() + word[1:]
+    return word

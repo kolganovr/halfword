@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import logging.handlers
+import math
 import os
 import queue
 import re
@@ -19,13 +20,14 @@ from collections import deque
 from dataclasses import replace as dc_replace
 
 from . import config as C
+from . import autocorrect as AC
 from . import lm, rerank
 from . import panel
 from . import updater as U
 from . import version
 from .caret import CaretLocator, SelectionTooLong
 from .compact import load_frozen, load_pub
-from .layout import LayoutDetector
+from .layout import LayoutDetector, LayoutFix
 from .llm import LLM, on_ac_power
 from .model import DOC_WEIGHT, PUB_STEM_COVER, WORD_CH, WORD_RE, BaseModel, Predictor, Suggestion, UserModel, lex_best, parse_context
 from .overlay import Overlay
@@ -56,6 +58,8 @@ SWITCH_CHECK_MS = 150  # через сколько проверить, что о
 SWITCH_OVERRIDE_S = 0.4  # столько хук переводит нажатия в новой раскладке, не спрашивая окно
 MANUAL_UNDO_S = 3.0    # повторная ручная клавиша за это время откатывает перевод
 SELECTION_MAX = 2000   # выделение длиннее ручная клавиша не переводит: целиком его из поля не прочитать
+USER_KNOWN = 3          # автоисправление: своё слово, набранное столько раз, исправлять нельзя
+PUB_KNOWN = 3           # и слово общей модели с таким счётом
 LAYOUT_STATE_MAX = 500  # столько слов со счётчиком отказов храним (самые давние забываем)
 POLL_FAST_MS = 8       # шаг главного цикла, пока печатают
 POLL_STEPS = ((2.0, POLL_FAST_MS), (5.0, 25), (15.0, 50))  # секунд без нажатий → шаг, мс
@@ -358,6 +362,8 @@ class App:
         self._icon_state = None
         self._menu_key = None
         self._pair_check = 0.0
+        self.corrector = None       # автоисправление опечаток (T-167): грузится в потоке после словарей раскладки
+        self._typo_loading = False
         self._init_layout()
         self._pub_seq = 0        # какая загрузка общей модели последняя
         self._pub_path = None    # файл общей модели, загруженной или грузящейся сейчас (None — выключена)
@@ -386,7 +392,10 @@ class App:
         p.banned = {w.lower() for w in cfg.banned_words}
         if p.pub is not None:
             self._apply_pub_cfg(p.pub)
+        if getattr(self, "corrector", None) is not None:
+            self.corrector.never = {w.lower() for w in cfg.typo_never}
         if hasattr(self, "layout"):
+            self._init_typo()
             self._update_gate()
         if hasattr(self, "_pub_path"):
             self._sync_pub()
@@ -478,8 +487,9 @@ class App:
         """Хук придерживает ввод после разделителя только при автозамене и готовом детекторе."""
         if getattr(self, "shared", None) is None:
             return  # ещё в __init__: выставится, когда загрузится детектор
-        self.shared.layout_gate = (self._layout_mode() == "auto" and self.layout is not None
-                                   and self.pair is not None and self.pair.ok and not self._auto_off())
+        layout = self._layout_mode() == "auto" and self.layout is not None and self.pair is not None and self.pair.ok
+        typo = self._typo_mode() == "auto" and getattr(self, "corrector", None) is not None
+        self.shared.layout_gate = (layout or typo) and not self._auto_off()
 
     def _auto_off(self) -> bool:
         """Автозамены в этом окне нет: программа в списке без автозамены, чёрный список или поле пароля."""
@@ -520,8 +530,144 @@ class App:
         self.miss = MissWatch(det.convert_text, lambda text: det.detect(text) is None)
         det.never = {w.lower() for w in self.cfg.layout_never}
         det._cache.clear()
+        self._init_typo()
         self._update_gate()
         log.info("детектор раскладки готов (таблица клавиш: %s)", self.pair.keymap_from if self.pair else "?")
+
+    # --- автоисправление опечаток (T-167) ---
+    def _typo_mode(self) -> str:
+        return getattr(self.cfg, "typo_mode", "off")
+
+    def _init_typo(self):
+        """Исправитель опечаток строится в потоке (индекс двух правок ~12 с, потом из кэша на диске) и только при
+        включённом режиме: словари берёт у детектора раскладки."""
+        det = getattr(self, "layout", None)
+        if self._typo_mode() != "auto" or det is None or self.corrector is not None or self._typo_loading:
+            return
+        self._typo_loading = True
+        never = list(self.cfg.typo_never)
+
+        def work():
+            try:
+                from . import morph
+                is_word = morph.is_word if morph.available() else None
+                if is_word is not None:
+                    is_word("тест")  # словарь pymorphy3 грузится здесь, а не на первом слове
+                corr = AC.Corrector((det.ru, det.en), lm=lm.load(), never=never, is_word=is_word)
+                corr.index(C.TYPO_INDEX_FILE)
+            except Exception:
+                log.exception("не загрузил исправитель опечаток")
+                self.cmds.put(lambda: setattr(self, "_typo_loading", False))
+                return
+            self.cmds.put(lambda: self._set_corrector(corr))
+
+        threading.Thread(target=work, daemon=True, name="typo-load").start()
+
+    def _set_corrector(self, corr):
+        self.corrector, self._typo_loading = corr, False
+        corr.extra = self._typo_known
+        self.predictor.user.suspect = self._typo_suspect
+        self._update_gate()
+        log.info("исправитель опечаток готов")
+
+    def _typo_suspect(self, w: str) -> bool:
+        """Новое слово похоже на опечатку: исправитель без контекста заменил бы его (тогда испытательный срок)."""
+        if self._typo_mode() != "auto" or self.corrector is None:
+            return False
+        fx = self.corrector.correct(w, [], start=True)
+        return bool(fx and fx.word)
+
+    def _typo_known(self, w: str) -> float:
+        """Слово известно по своим счётам или общей модели (частота в Zipf; 0 — нет). Слово на испытательном сроке
+        (UserModel.trial) своим не считается, пока не наберётся."""
+        n = self.predictor.user.uni.get(w, 0)
+        if n >= USER_KNOWN:
+            return 3.0
+        pub = getattr(self.predictor, "pub", None)
+        c = pub.base.uni.get(w, 0) if pub is not None else 0
+        return 1.5 + math.log10(c) if c >= PUB_KNOWN else 0.0
+
+    def _typo_auto(self, ch: str):
+        """Слово закрыто разделителем и это опечатка — исправить и взвести отмену Backspace, как у раскладки."""
+        if (self._typo_mode() != "auto" or self.corrector is None or self._auto_off() or self.password
+                or not (ch.isspace() or ch in GATE_DELIMS) or self.undo is not None):
+            return  # undo взведён — это слово только что исправила раскладка
+        got = AC.last_word(self.buf[:-1])
+        if got is None:
+            return
+        word, ctx, start = got
+        if self._end() - 1 - len(word) < getattr(self, "layout_floor", 0):
+            return  # отменённое не трогаем
+        fx = self.corrector.correct(word, ctx, start)
+        if fx is None or not fx.word:
+            return
+        field = self.caret.text_before_caret(len(word) + 1 + SYNC_LAG + 1)
+        if field and not self._field_ok(field):
+            log.debug("автоисправление пропущено: поле не совпадает с буфером")
+            return
+        if self.shared.gate_expired or self._typed_ahead():
+            return
+        cyr = any("а" <= c <= "я" or c == "ё" for c in fx.word.lower())
+        fix = LayoutFix(erase=len(word) + 1, insert=fx.word + ch, original=word + ch, to_cyr=cyr, words=1,
+                        margin=fx.score, auto=True, closed=True, switch=False)
+        learned = self.learned
+        if learned and learned[0] == self._end() - 1 and learned[-1].lower() == word.lower():
+            # набранное уже выучено на разделителе: учим задуманное слово вместо опечатки
+            self.predictor.user.unlearn(*learned[1:])
+            self.predictor.user.learn(learned[1], learned[2], fx.word)
+            learned = self.learned = (learned[0] - len(word) + len(fx.word), learned[1], learned[2], fx.word)
+        else:
+            learned = None
+        self._hide()
+        self.usage.typo_done("accepted", len(word), self.exe)
+        self.buf = self.buf[:max(0, len(self.buf) - fix.erase)]
+        self._append(fix.insert)
+        self.sync_due = self.pending_reload = False
+        self.suggestion = None
+        self.undo = {"fix": fix, "prev": 0, "end": self._end(), "typo": True, "learned": learned,
+                     "trusted": self.sync_ok and self.exe not in TERMINAL_EXES}
+        self.shared.undo_armed = True
+        self._insert(fix.insert, erase=fix.erase)
+        log.debug("автоисправление опечатки (%s правки)", fx.edits)
+
+    def _typo_undone(self, u: dict):
+        """Отмена автоисправления: набранное слово — настоящее. Учим его (с полным весом, без испытательного
+        срока), вторая отмена того же слова — в исключения typo_never."""
+        fix = u.get("full", u["fix"])
+        word = fix.original.strip().strip("".join(GATE_DELIMS)).lower()
+        learned = u.get("learned")
+        if learned:
+            self.predictor.user.unlearn(*learned[1:])
+            self.predictor.user.learn(learned[1], learned[2], word)
+            self.learned = None
+        trial = getattr(self.predictor.user, "confirm", None)
+        if trial is not None:
+            trial(word)
+        self.usage.typo_done("undone", len(word), self.exe)
+        if not u.get("trusted", True):
+            return
+        key = self._reject_key("typo " + word)
+        if self.layout_state is None:
+            self.layout_state = {}
+        undo = self.layout_state.setdefault("typo_undo", {})
+        n = undo.pop(key, 0) + 1
+        undo[key] = n
+        while len(undo) > LAYOUT_STATE_MAX:
+            undo.pop(next(iter(undo)))
+        if n >= 2:
+            undo.pop(key)
+            if word not in self.cfg.typo_never:
+                self.cfg.typo_never.append(word)
+                self.cfg.save()
+                if self.corrector is not None:
+                    self.corrector.never.add(word)
+            self.usage.typo_done("never", len(word), self.exe)
+            log.info("слово ушло в исключения автоисправления (после второй отмены)")
+        try:
+            C.LAYOUT_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            C.LAYOUT_STATE_FILE.write_text(json.dumps(self.layout_state, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            log.exception("не сохранил layout_state.json")
 
     def layout_status(self) -> str:
         """Для панели: почему исправление раскладки не работает или что оно работает."""
@@ -777,12 +923,16 @@ class App:
         self.undone_words = (getattr(self, "undone_words", []) + words)[-50:]  # только в памяти, до выхода
         full = u.get("full", fix)  # исправление целиком, с разделителем: для журнала, статистики и исключений
         self._hide()
-        self._switch_hkl(u["prev"])  # до вставки: придержанные нажатия повторятся уже в прежней раскладке
+        if not u.get("typo"):
+            self._switch_hkl(u["prev"])  # до вставки: придержанные нажатия повторятся уже в прежней раскладке
         self.buf = self.buf[:max(0, len(self.buf) - len(fix.insert))]
         self._append(fix.original)
         self.layout_floor = self._end()  # отменённое детектор больше не трогает
         self.sync_due = False
         self._insert(fix.original, erase=len(fix.insert))
+        if u.get("typo"):
+            self._typo_undone(u)
+            return True
         info = layout_info(full.original, full.to_cyr, full.words, self._layout_mode(), "auto")
         self.usage.layout_done("undone", info, self.exe)
         self.stats.layout_fixed(*u.get("counted", (full.erase, len(full.insert))), undo=True)
@@ -1117,6 +1267,7 @@ class App:
             self.dismissed = False
             self._layout_auto(ch)
             self._layout_inword(ch)
+            self._typo_auto(ch)
         elif kind == "bs":
             self.inword = None
             self._miss_bs(self.buf[-1:])

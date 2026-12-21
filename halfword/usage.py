@@ -389,6 +389,12 @@ class Usage:
         t0 = lay["t"] if lay and out == "accepted" and info["how"] in ("inword", "delim") else self.clock()
         return self._lay_row(out, info, app, t0, **extra)
 
+    def typo_done(self, out: str, length: int, app: str) -> dict:
+        """Автоисправление опечатки (accepted), его отмена (undone) или слово в исключениях (never): только длина."""
+        r = dict(t=int(self.clock()), app=app, src="autofix", out=out, len=len_bucket(length))
+        self.rows.append(r)
+        return r
+
     def layout_missed(self, app: str, dir_: str, len_: str):
         self._lay_row("missed", dict(dir=dir_, len=len_), app, self.clock())
 
