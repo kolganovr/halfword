@@ -98,6 +98,13 @@ class Params:
     real_gap: float = 1.5         # перевес над вторым кандидатом
     real_cand_zipf: float = 3.5   # кандидат не реже (Zipf)
     real_keep_zipf: float = 6.0   # набранное слово такой частоты и выше не трогаем
+    split_ctx: bool = True        # склеенные слова (пропущен пробел) разрезать на два известных
+    split_min_len: int = 4        # длина набранного не меньше
+    split_zipf: float = 3.0       # обе части не реже (Zipf); часть из одной буквы - только из частых
+    split_one_zipf: float = 6.0
+    split_two_zipf: float = 5.0  # часть из двух букв не реже (Zipf)   # порог частоты (Zipf) для однобуквенной части
+    split_cost: float = 4.0       # цена пропущенного пробела (как цена правки в оценке)
+    split_margin: float = 3.0     # перевес разреза над "как набрано" и над лучшим обычным кандидатом
 
 
 @dataclass
@@ -394,11 +401,26 @@ class Corrector:
         if "-" in low:
             return self._correct_parts(word, ctx)
         scored = self.rank(low, ctx)
+        keep: float | None = None
+        if self.p.split_ctx and not name and len(low) >= self.p.split_min_len:
+            sp = self._split_best(low, ctx)
+            if sp is not None:
+                sp_score, a, b = sp
+                keep = self.keep_score(low, ctx)
+                over_split = sp_score - self.p.lm_weight * keep
+                best_regular = scored[0][0] if scored else -math.inf
+                if over_split >= self.p.split_margin and sp_score - best_regular >= self.p.split_margin:
+                    joined = a + " " + b
+                    sp_gap = sp_score - best_regular if scored else 99.0
+                    cands = [(joined, round(sp_score, 2))] + [(w, round(s, 2)) for s, w, *_ in scored[:4]]
+                    return Fix(word=_recase(word, joined), typed=word, score=over_split, gap=sp_gap,
+                               cost=self.p.split_cost, edits=1, candidates=cands)
         if not scored:
             return None
         best = scored[0]
         gap = best[0] - scored[1][0] if len(scored) > 1 else 99.0
-        keep = self.keep_score(low, ctx)
+        if keep is None:
+            keep = self.keep_score(low, ctx)
         if name:
             keep = max(keep, self.p.name_keep)
         over = best[0] - self.p.lm_weight * keep
@@ -499,6 +521,35 @@ class Corrector:
         if over < p.real_margin or gap < p.real_gap:
             fix.word = ""
         return fix
+
+    def _split_floor(self, part: str, one_z: float) -> float:
+        """Порог частоты части разреза: у одно- и двухбуквенных выше (в словарях много коротких сокращений)."""
+        if len(part) == 1:
+            return one_z
+        return max(self.p.split_zipf, self.p.split_two_zipf) if len(part) == 2 else self.p.split_zipf
+
+    def _split_best(self, low: str, ctx: list[str]) -> tuple[float, str, str] | None:
+        """Лучшее разбиение склеенного слова на два известных: (оценка, левая, правая) или None."""
+        p = self.p
+        one_z = max(p.split_zipf, p.split_one_zipf)
+        pairs: list[tuple[str, str]] = []
+        for i in range(1, len(low)):
+            a, b = low[:i], low[i:]
+            if self.zipf_any(a) < self._split_floor(a, one_z):
+                continue
+            if self.zipf_any(b) < self._split_floor(b, one_z):
+                continue
+            pairs.append((a, b))
+        if not pairs:
+            return None
+        priors_a = self.prior(ctx, [a for a, _ in pairs])
+        best: tuple[float, str, str] | None = None
+        for (a, b), pa in zip(pairs, priors_a):
+            pb = self.prior(ctx + [a], [b])[0]
+            score = p.lm_weight * (pa + pb) - p.split_cost
+            if best is None or score > best[0]:
+                best = (score, a, b)
+        return best
 
     def rank(self, low: str, ctx: list[str]) -> list[tuple[float, str, float, int, float]]:
         """Кандидаты исправления, лучшие первыми: (оценка, слово, цена правок, число правок, prior)."""

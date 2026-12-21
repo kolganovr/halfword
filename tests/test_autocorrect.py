@@ -323,6 +323,20 @@ class AppTypoTest(unittest.TestCase):
         self.type_("и напсиал ")
         self.assertEqual(self.field.text, "он написал и напсиал ")
 
+    def test_split_glued_word_and_undo(self):
+        lex = _MemLex({"тихо": 6.0, "в": 7.0, "доме": 5.5})
+        lm = _FakeLM({("тихо",): {"в": -1.0, "доме": -8.0}, ("тихо", "в"): {"доме": -1.0}})
+        self.me._set_corrector(AC.Corrector([lex], lm=lm, params=AC.Params(split_ctx=True)))
+        self.type_("тихо вдоме ")
+        self.assertEqual(self.field.text, "тихо в доме ")
+        self.assertEqual(self.me.buf, "тихо в доме ")
+        self.assertEqual(self.me.predictor.user.uni.get("в доме", 0), 0)
+        self.me._handle("layout_undo")
+        self.assertEqual(self.field.text, "тихо в доме")
+        self.me._handle("layout_undo")
+        self.assertEqual(self.field.text, "тихо вдоме")
+        self.assertEqual(self.me.predictor.user.uni.get("в доме", 0), 0)
+
 
 class _FakeCorrector:
     def __init__(self, fixes):
@@ -716,6 +730,71 @@ class RealCtxTest(unittest.TestCase):
             params=AC.Params(real_ctx=True),
         )
         self.assertIsNone(c.correct("дом", ["тяжелый"]))
+
+
+class SplitCtxTest(unittest.TestCase):
+    """Разрезание склеенных слов (пропущен пробел) под флагом split_ctx."""
+
+    def test_split_off_leaves_glued_word_untouched(self):
+        lex = _MemLex({"это": 6.5, "был": 6.5})
+        lm = _FakeLM({("там",): {"это": -1.0}, ("там", "это"): {"был": -1.0}})
+        c = AC.Corrector([lex], lm=lm, params=AC.Params(split_ctx=False))
+        self.assertIsNone(c.correct("этобыл", ["там"]))
+
+    def test_split_on_splits_with_context_and_keeps_case_at_sentence_start(self):
+        lex = _MemLex({"в": 7.0, "доме": 5.5, "это": 6.5, "был": 6.5})
+        lm = _FakeLM({
+            ("тихо",): {"в": -1.0, "доме": -8.0},
+            ("тихо", "в"): {"доме": -1.0},
+            (): {"в": -1.5},
+            ("в",): {"доме": -1.0},
+            ("там",): {"это": -1.0},
+            ("там", "это"): {"был": -1.0},
+        })
+        c = AC.Corrector([lex], lm=lm, params=AC.Params(split_ctx=True))
+
+        fx = c.correct("вдоме", ["тихо"])
+        self.assertIsNotNone(fx)
+        self.assertEqual(fx.word, "в доме")
+        self.assertEqual(fx.edits, 1)
+        self.assertEqual(fx.cost, c.p.split_cost)
+
+        fx_start = c.correct("Вдоме", [], start=True)
+        self.assertIsNotNone(fx_start)
+        self.assertEqual(fx_start.word, "В доме")
+
+        # С большой буквы в середине предложения — правило имени запрещает разрез
+        self.assertIsNone(c.correct("Этобыл", ["там"], start=False))
+
+    def test_split_skips_unknown_part_and_rare_one_letter_part(self):
+        lex_unknown = _MemLex({"в": 7.0})
+        lm = _FakeLM({("тихо",): {"в": -1.0, "ш": -1.0, "дом": -1.0}, ("тихо", "в"): {"замок": -1.0}})
+        c_unknown = AC.Corrector([lex_unknown], lm=lm, params=AC.Params(split_ctx=True))
+        self.assertIsNone(c_unknown.correct("взамок", ["тихо"]))
+
+        lex_rare_left = _MemLex({"ш": 4.5, "доме": 5.5})
+        lm_rare = _FakeLM({
+            ("тихо",): {"ш": -1.0, "доме": -8.0, "дом": -1.0},
+            ("тихо", "ш"): {"доме": -1.0},
+            ("тихо", "дом"): {"ш": -1.0},
+        })
+        c_left = AC.Corrector([lex_rare_left], lm=lm_rare, params=AC.Params(split_ctx=True))
+        self.assertIsNone(c_left._split_best("шдоме", ["тихо"]))
+
+        lex_rare_right = _MemLex({"дом": 5.5, "ш": 4.5})
+        c_right = AC.Corrector([lex_rare_right], lm=lm_rare, params=AC.Params(split_ctx=True))
+        self.assertIsNone(c_right._split_best("домш", ["тихо"]))
+
+    def test_regular_one_edit_wins_over_split(self):
+        lex = _MemLex({"дома": 6.0, "дом": 6.0, "на": 7.0})
+        lm = _FakeLM({
+            ("старый",): {"дома": -1.0, "дом": -4.0},
+            ("старый", "дом"): {"на": -4.0},
+        })
+        c = AC.Corrector([lex], lm=lm, params=AC.Params(split_ctx=True))
+        fx = c.correct("домна", ["старый"])
+        self.assertIsNotNone(fx)
+        self.assertEqual(fx.word, "дома")
 
 
 if __name__ == "__main__":

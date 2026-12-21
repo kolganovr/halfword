@@ -632,7 +632,10 @@ class App:
         fix = LayoutFix(erase=len(word) + 1, insert=fx.word + ch, original=word + ch, to_cyr=cyr, words=1,
                         margin=fx.score, auto=True, closed=True, switch=False)
         learned = self.learned
-        if learned and learned[0] == self._end() - 1 and learned[-1].lower() == word.lower():
+        if learned and learned[0] == self._end() - 1 and learned[-1].lower() == word.lower() and " " in fx.word:
+            self.predictor.user.unlearn(*learned[1:])  # склейку забываем, два слова не учим
+            learned = None
+        elif learned and learned[0] == self._end() - 1 and learned[-1].lower() == word.lower():
             # набранное уже выучено на разделителе: учим задуманное слово вместо опечатки
             self.predictor.user.unlearn(*learned[1:])
             self.predictor.user.learn(learned[1], learned[2], fx.word)
