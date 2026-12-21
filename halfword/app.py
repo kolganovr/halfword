@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import logging.handlers
+import math
 import os
 import queue
 import re
@@ -15,16 +16,18 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
+from collections import deque
 from dataclasses import replace as dc_replace
 
 from . import config as C
+from . import autocorrect as AC
 from . import lm, rerank
 from . import panel
 from . import updater as U
 from . import version
 from .caret import CaretLocator, SelectionTooLong
 from .compact import load_frozen, load_pub
-from .layout import LayoutDetector
+from .layout import LayoutDetector, LayoutFix
 from .llm import LLM, on_ac_power
 from .model import DOC_WEIGHT, PUB_STEM_COVER, WORD_CH, WORD_RE, BaseModel, Predictor, Suggestion, UserModel, lex_best, parse_context
 from .overlay import Overlay
@@ -33,18 +36,31 @@ from .trainer import Trainer
 from .usage import MissWatch, Usage, layout_info, place
 from .winhook import (GATE_DELIMS, LANG_ENGLISH, LANG_RUSSIAN, MAGIC, VK_BACK, VK_RIGHT, VK_TAB, Hook, Shared,
                       focus_hkl, layout_pair, primary_lang, process_name, send_key, send_text, switch_layout,
-                      user32, window_header)
+                      user32, window_header, winmm)
 
 log = logging.getLogger("halfword")
 DEBUG = os.environ.get("HALFWORD_DEBUG") == "1"  # в лог пишется и текст подсказок — только для отладки
 WORD_END_RE = re.compile(rf"[{WORD_CH}]$")
+_WORD_CH_RE = re.compile(rf"[{WORD_CH}\-'’]")
+
+
+def _word_ch(c: str) -> bool:
+    return bool(_WORD_CH_RE.fullmatch(c))
 SHOW_DELAY_MS = 20     # потом уточняем позицию, когда приложение передвинет каретку
 SAVE_EVERY_S = 120
 BUF_MAX = 2000
 SYNC_CHARS = 64        # сколько текста поля сверять с концом буфера после нажатия
+# темп вставки по программам: (пауза после каждого Backspace, пауза после стирания, пауза между буквами), с.
+# Новый Блокнот (WinUI) при быстром стирании пачкой путает следующие юникод-нажатия: начало слова заменяется
+# повтором одного символа или пробелами. Стенд Документация: 0 искажений из 120 слов на этих паузах, 8-16 из 20 на
+# прежних (Backspace без пауз, 2 мс между буквами).
+INSERT_PACE = {"notepad.exe": (0.005, 0.02, 0.015)}
 SYNC_LAG = 3           # поле может отставать от буфера на столько символов (приложение ещё не вставило)
 TERMINAL_LAG = 12      # в терминале (Claude Code рисует ввод сам) поле отстаёт сильнее: до 5–6 символов на быстром наборе (T-108)
 TERMINAL_EXES = {"windowsterminal.exe", "conhost.exe", "openconsole.exe", "wezterm-gui.exe", "alacritty.exe", "mintty.exe"}
+RECENT_MAX = 32        # сколько недавних состояний буфера помнить
+FIELD_STALE_S = 1.5    # столько поле может показывать прежнее состояние буфера: стёртую букву, текст до замены
+TERMINAL_SETTLE_S = 0.4  # столько после замены поле терминала не сверяем: оно ещё показывает старый текст
 SYNC_GIVE_UP = 5       # столько расхождений подряд — поле отдаёт не тот текст, в этом окне больше не сверяем
 CYR_RE = re.compile(r"[А-Яа-яЁё]")
 LAYOUT_TAIL = 400      # сколько символов текста отдаём детектору раскладки (смотрит на последние слова)
@@ -52,6 +68,8 @@ SWITCH_CHECK_MS = 150  # через сколько проверить, что о
 SWITCH_OVERRIDE_S = 0.4  # столько хук переводит нажатия в новой раскладке, не спрашивая окно
 MANUAL_UNDO_S = 3.0    # повторная ручная клавиша за это время откатывает перевод
 SELECTION_MAX = 2000   # выделение длиннее ручная клавиша не переводит: целиком его из поля не прочитать
+USER_KNOWN = 3          # автоисправление: своё слово, набранное столько раз, исправлять нельзя
+PUB_KNOWN = 3           # и слово общей модели с таким счётом
 LAYOUT_STATE_MAX = 500  # столько слов со счётчиком отказов храним (самые давние забываем)
 POLL_FAST_MS = 8       # шаг главного цикла, пока печатают
 POLL_STEPS = ((2.0, POLL_FAST_MS), (5.0, 25), (15.0, 50))  # секунд без нажатий → шаг, мс
@@ -130,7 +148,28 @@ def field_agrees(buf: str, field: str, lag_max: int = SYNC_LAG, ahead: int = 0) 
         n = min(len(b0), len(fj))
         if n >= 2 and b0[-n:] == fj[-n:]:
             return True
-    return False
+    return "\n" in buf and _line_agrees(_ws_free(buf[buf.rindex("\n") + 1:]), f, lag_max, ahead)
+
+
+def _line_agrees(line: str, f: str, lag_max: int, ahead: int) -> bool:
+    """После Enter поле чата или терминала пустое, а буфер помнит прошлое сообщение: сверяем только новую строку.
+
+    Прежде начало нового сообщения сравнивалось с хвостом прошлого, и каждая буква была расхождением: буфер «чинился»
+    отстающим полем и терял буквы, сверка выключалась, а автозамена пропускала первые слова (T-176).
+    Короткое совпадение засчитываем, только если перед ним начало поля или приглашение: одна буква совпадёт и случайно.
+    """
+    def same(b: str, g: str) -> bool:
+        if len(b) >= len(g):
+            return b.endswith(g)
+        return g.endswith(b) and (g[-len(b) - 1] in PROMPT_CHARS or len(b) >= 4)
+
+    for lag in range(min(lag_max, len(line)) + 1):
+        b = line[:len(line) - lag]
+        if not b:
+            return f[-1] in PROMPT_CHARS  # новая строка ещё не нарисована
+        if same(b, f):
+            return True
+    return any(same(line, f[:len(f) - j]) for j in range(1, min(ahead, len(f) - 1) + 1))
 
 
 def _ws_free(s: str) -> str:
@@ -185,7 +224,9 @@ def field_merge(buf: str, field: str, lag_max: int = SYNC_LAG, keyed: str = "") 
             head = keyed[:len(keyed) - k]
             hs = _nospace(head)
             if hs and fs.endswith(hs):
-                return join_field(f, keyed[len(head):].lstrip(" ") if f.endswith(" ") else keyed[len(head):])
+                return join_field(f, keyed[len(head.rstrip(" ")):])  # пробел в конце поля срезан выше — вернуть его
+        if fs and fs[-1] in PROMPT_CHARS:
+            return join_field(f, keyed)  # в поле одно приглашение: не нарисовано ещё ничего из набранного
     return field
 
 
@@ -281,6 +322,7 @@ class App:
         self.key_hint = "→" if self.shared.accept_right else "Tab"
         self.buf = ""
         self.keyed = ""       # последние буквы, набранные клавишами подряд: пересверка с отстающим полем (T-142)
+        self.recent: deque = deque(maxlen=RECENT_MAX)  # недавние концы буфера: поле могло отстать до любого из них
         self.buf_off = 0      # абсолютная позиция начала buf (буфер — скользящее окно BUF_MAX)
         self.history: dict[int, Suggestion] = {}  # показанные подсказки по id: Tab вставляет ту, что была на плашке
         self.shown_id = 0
@@ -316,6 +358,7 @@ class App:
         self.last_key = 0.0       # для выгрузки LLM по простою
         self.gaps: list[float] = []  # паузы между последними нажатиями, мс — быстрый набор
         self.learned = None       # (абс. конец слова, c2, c1, слово) последнего выученного — откатить, если стёрли
+        self.erase = None         # журнал разработчика: [буфер, смещение, докуда стёрли] до серии Backspace
         self.panel = None
         self.on_ac = True
         self.power_checked = 0.0
@@ -330,6 +373,8 @@ class App:
         self._icon_state = None
         self._menu_key = None
         self._pair_check = 0.0
+        self.corrector = None       # автоисправление опечаток (T-167): грузится в потоке после словарей раскладки
+        self._typo_loading = False
         self._init_layout()
         self._pub_seq = 0        # какая загрузка общей модели последняя
         self._pub_path = None    # файл общей модели, загруженной или грузящейся сейчас (None — выключена)
@@ -358,7 +403,10 @@ class App:
         p.banned = {w.lower() for w in cfg.banned_words}
         if p.pub is not None:
             self._apply_pub_cfg(p.pub)
+        if getattr(self, "corrector", None) is not None:
+            self.corrector.never = {w.lower() for w in cfg.typo_never}
         if hasattr(self, "layout"):
+            self._init_typo()
             self._update_gate()
         if hasattr(self, "_pub_path"):
             self._sync_pub()
@@ -371,6 +419,7 @@ class App:
         pub.min_support = cfg.pub_min_support
         pub.short_penalty, pub.min_insert, pub.next_min_tri = p.short_penalty, p.min_insert, p.next_min_tri
         pub.doc_weight, pub.banned = p.doc_weight, p.banned
+        pub.ev_prior = p.ev_prior  # T-121: поправка на малую массу под префиксом — и у общей модели
 
     def _sync_pub(self):
         """Включить, выключить или сменить общую модель по настройкам; файл читается в потоке."""
@@ -449,8 +498,9 @@ class App:
         """Хук придерживает ввод после разделителя только при автозамене и готовом детекторе."""
         if getattr(self, "shared", None) is None:
             return  # ещё в __init__: выставится, когда загрузится детектор
-        self.shared.layout_gate = (self._layout_mode() == "auto" and self.layout is not None
-                                   and self.pair is not None and self.pair.ok and not self._auto_off())
+        layout = self._layout_mode() == "auto" and self.layout is not None and self.pair is not None and self.pair.ok
+        typo = self._typo_mode() == "auto" and getattr(self, "corrector", None) is not None
+        self.shared.layout_gate = (layout or typo) and not self._auto_off()
 
     def _auto_off(self) -> bool:
         """Автозамены в этом окне нет: программа в списке без автозамены, чёрный список или поле пароля."""
@@ -491,8 +541,227 @@ class App:
         self.miss = MissWatch(det.convert_text, lambda text: det.detect(text) is None)
         det.never = {w.lower() for w in self.cfg.layout_never}
         det._cache.clear()
+        self._init_typo()
         self._update_gate()
         log.info("детектор раскладки готов (таблица клавиш: %s)", self.pair.keymap_from if self.pair else "?")
+
+    # --- автоисправление опечаток (T-167) ---
+    def _typo_mode(self) -> str:
+        return getattr(self.cfg, "typo_mode", "off")
+
+    def _init_typo(self):
+        """Исправитель опечаток строится в потоке (индекс двух правок ~12 с, потом из кэша на диске) и только при
+        включённом режиме: словари берёт у детектора раскладки."""
+        det = getattr(self, "layout", None)
+        if self._typo_mode() != "auto" or det is None or self.corrector is not None or self._typo_loading:
+            return
+        self._typo_loading = True
+        never = list(self.cfg.typo_never)
+
+        def work():
+            try:
+                from . import morph
+                is_word = morph.is_word if morph.available() else None
+                if is_word is not None:
+                    is_word("тест")  # словарь pymorphy3 грузится здесь, а не на первом слове
+                corr = AC.Corrector((det.ru, det.en), lm=lm.load(), never=never, is_word=is_word)
+                corr.index(C.TYPO_INDEX_FILE)
+            except Exception:
+                log.exception("не загрузил исправитель опечаток")
+                self.cmds.put(lambda: setattr(self, "_typo_loading", False))
+                return
+            self.cmds.put(lambda: self._set_corrector(corr))
+
+        threading.Thread(target=work, daemon=True, name="typo-load").start()
+
+    def _set_corrector(self, corr):
+        self.corrector, self._typo_loading = corr, False
+        corr.extra = self._typo_known
+        corr.context_cands = self._typo_likely
+        self.predictor.user.suspect = self._typo_suspect
+        self._update_gate()
+        log.info("исправитель опечаток готов")
+
+    def _typo_likely(self, ctx: list[str]) -> list[str]:
+        """Вероятные следующие слова по двум предыдущим (кандидаты исправителю, Params.ctx_cands)."""
+        if not ctx:
+            return []
+        n = self.corrector.p.ctx_n if self.corrector is not None else 200
+        dist, _support, _g3 = self.predictor._dist(ctx[-2] if len(ctx) > 1 else "", ctx[-1], "", top=n)
+        return [w for w, _p in dist[:n]]
+
+    def _typo_suspect(self, w: str) -> bool:
+        """Новое слово похоже на опечатку: исправитель без контекста заменил бы его (тогда испытательный срок)."""
+        if self._typo_mode() != "auto" or self.corrector is None:
+            return False
+        fx = self.corrector.correct(w, [], start=True)
+        return bool(fx and fx.word)
+
+    def _typo_known(self, w: str) -> float:
+        """Слово известно по своим счётам или общей модели (частота в Zipf; 0 — нет). Слово на испытательном сроке
+        (UserModel.trial) своим не считается, пока не наберётся."""
+        n = self.predictor.user.uni.get(w, 0)
+        if n >= USER_KNOWN:
+            return 3.0
+        pub = getattr(self.predictor, "pub", None)
+        c = pub.base.uni.get(w, 0) if pub is not None else 0
+        return 1.5 + math.log10(c) if c >= PUB_KNOWN else 0.0
+
+    def _typo_auto(self, ch: str):
+        """Слово закрыто разделителем и это опечатка — исправить и взвести отмену Backspace, как у раскладки."""
+        if (self._typo_mode() != "auto" or self.corrector is None or self._auto_off() or self.password
+                or not (ch.isspace() or ch in GATE_DELIMS) or self.undo is not None):
+            return  # undo взведён — это слово только что исправила раскладка
+        got = AC.last_word(self.buf[:-1])
+        if got is None:
+            return
+        word, ctx, start = got
+        if self._end() - 1 - len(word) < getattr(self, "layout_floor", 0):
+            return  # отменённое не трогаем
+        fx = self.corrector.correct(word, ctx, start)
+        dev = getattr(self.cfg, "typo_dev_log", False)
+        if dev:
+            self._dev(self._dev_decision(word, ctx, start, fx))
+        if fx is None or not fx.word:
+            return
+        field = self.caret.text_before_caret(len(word) + 1 + SYNC_LAG + 1)
+        if field and not self._field_ok(field):
+            log.debug("автоисправление пропущено: поле не совпадает с буфером")
+            if dev:
+                self._dev({"ev": "skip", "typed": word, "why": "field"})
+            return
+        if self.shared.gate_expired or self._typed_ahead():
+            if dev:
+                self._dev({"ev": "skip", "typed": word, "why": "late"})
+            return
+        cyr = any("а" <= c <= "я" or c == "ё" for c in fx.word.lower())
+        fix = LayoutFix(erase=len(word) + 1, insert=fx.word + ch, original=word + ch, to_cyr=cyr, words=1,
+                        margin=fx.score, auto=True, closed=True, switch=False)
+        learned = self.learned
+        if learned and learned[0] == self._end() - 1 and learned[-1].lower() == word.lower() and " " in fx.word:
+            self.predictor.user.unlearn(*learned[1:])  # склейку забываем, два слова не учим
+            learned = None
+        elif learned and learned[0] == self._end() - 1 and learned[-1].lower() == word.lower():
+            # набранное уже выучено на разделителе: учим задуманное слово вместо опечатки
+            self.predictor.user.unlearn(*learned[1:])
+            self.predictor.user.learn(learned[1], learned[2], fx.word)
+            learned = self.learned = (learned[0] - len(word) + len(fx.word), learned[1], learned[2], fx.word)
+        else:
+            learned = None
+        self._hide()
+        self.usage.typo_done("accepted", len(word), self.exe)
+        self.buf = self.buf[:max(0, len(self.buf) - fix.erase)]
+        self._append(fix.insert)
+        self.sync_due = self.pending_reload = False
+        self.suggestion = None
+        self.undo = {"fix": fix, "prev": 0, "end": self._end(), "typo": True, "learned": learned,
+                     "trusted": self.sync_ok and self.exe not in TERMINAL_EXES}
+        self.shared.undo_armed = True
+        self._insert(fix.insert, erase=fix.erase)
+        log.debug("автоисправление опечатки (%s правки)", fx.edits)
+
+    def _self_fix(self, ch: str):
+        """Журнал разработчика: слово стёрли Backspace и набрали заново. На разделителе после новой версии пишется
+        пара: что было набрано (typed) и что стало (final), closed — стёртое слово уже было закрыто разделителем.
+        was и now — весь стёртый и весь новый кусок, если стирали больше одного слова."""
+        e = getattr(self, "erase", None)
+        if e is None or _word_ch(ch):
+            return
+        self.erase = None
+        snap, off, low = e
+        i = low - off
+        if not 0 <= i <= len(snap):
+            return
+        ws = i
+        while ws > 0 and _word_ch(snap[ws - 1]):
+            ws -= 1
+        we = i
+        while we < len(snap) and _word_ch(snap[we]):
+            we += 1
+        a = off + ws - self.buf_off
+        keep = min(ws, 20)
+        if a < keep or a > len(self.buf) or snap[ws - keep:ws] != self.buf[a - keep:a]:
+            return  # текст перед словом другой: курсор уходил или буфер перечитан
+        j = a
+        while j < len(self.buf) and _word_ch(self.buf[j]):
+            j += 1
+        old, new = snap[ws:we], self.buf[a:j]
+        if not old or not new or old == new:
+            return
+        got = AC.last_word(self.buf[:j])
+        self._dev({"ev": "self_fix", "typed": old, "final": new, "closed": we < len(snap),
+                   "ctx": got[1][-2:] if got else [], "was": snap[ws:][:80], "now": self.buf[a:][:80]})
+
+    def _dev_decision(self, word: str, ctx: list[str], start: bool, fx) -> dict:
+        """Запись журнала разработчика о закрытом слове: что набрано и почему исправлено или оставлено."""
+        corr = self.corrector
+        rec = {"ev": "word", "typed": word, "ctx": ctx[-2:], "start": start}
+        if fx is None:
+            low = word.lower()
+            rec["why"] = "skip" if not corr.correctable(word) else "known" if corr.known(low) else "no_cands"
+            return rec
+        if fx.word:
+            why = "fix"
+        elif fx.score < corr.p.margin:
+            why = "keep"
+        else:
+            why = "ambiguous"
+        rec.update(why=why, fix=fx.word, score=round(fx.score, 2), gap=round(fx.gap, 2), cost=round(fx.cost, 2),
+                   edits=fx.edits, cands=fx.candidates[:3])
+        return rec
+
+    def _dev(self, rec: dict):
+        """Режим разработчика (typo_dev_log): журнал решений исправителя с текстом слов, DEV_DIR/typo-ДАТА.jsonl.
+        Только при явном включении; обычный журнал usage.jsonl текста не содержит."""
+        if not getattr(self.cfg, "typo_dev_log", False):
+            return
+        try:
+            C.DEV_DIR.mkdir(parents=True, exist_ok=True)
+            row = {"t": round(time.time(), 2), "app": self.exe, **rec}
+            with (C.DEV_DIR / time.strftime("typo-%Y-%m-%d.jsonl")).open("a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
+            log.exception("не записал журнал разработчика")
+
+    def _typo_undone(self, u: dict):
+        """Отмена автоисправления: набранное слово — настоящее. Учим его (с полным весом, без испытательного
+        срока), вторая отмена того же слова — в исключения typo_never."""
+        fix = u.get("full", u["fix"])
+        word = fix.original.strip().strip("".join(GATE_DELIMS)).lower()
+        learned = u.get("learned")
+        if learned:
+            self.predictor.user.unlearn(*learned[1:])
+            self.predictor.user.learn(learned[1], learned[2], word)
+            self.learned = None
+        trial = getattr(self.predictor.user, "confirm", None)
+        if trial is not None:
+            trial(word)
+        self.usage.typo_done("undone", len(word), self.exe)
+        self._dev({"ev": "undone", "typed": word})
+        if not u.get("trusted", True):
+            return
+        key = self._reject_key("typo " + word)
+        if self.layout_state is None:
+            self.layout_state = {}
+        undo = self.layout_state.setdefault("typo_undo", {})
+        n = undo.pop(key, 0) + 1
+        undo[key] = n
+        while len(undo) > LAYOUT_STATE_MAX:
+            undo.pop(next(iter(undo)))
+        if n >= 2:
+            undo.pop(key)
+            if word not in self.cfg.typo_never:
+                self.cfg.typo_never.append(word)
+                self.cfg.save()
+                if self.corrector is not None:
+                    self.corrector.never.add(word)
+            self.usage.typo_done("never", len(word), self.exe)
+            log.info("слово ушло в исключения автоисправления (после второй отмены)")
+        try:
+            C.LAYOUT_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            C.LAYOUT_STATE_FILE.write_text(json.dumps(self.layout_state, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            log.exception("не сохранил layout_state.json")
 
     def layout_status(self) -> str:
         """Для панели: почему исправление раскладки не работает или что оно работает."""
@@ -510,7 +779,7 @@ class App:
             return False
         return primary_lang(focus_hkl(self.fg)) not in (LANG_RUSSIAN, LANG_ENGLISH)
 
-    def _layout_text(self) -> str | None:
+    def _layout_text(self, manual: bool = False) -> str | None:
         """Текст для детектора: после «нижней границы» (отменённое и отклонённое не берём), не длиннее LAYOUT_TAIL.
 
         None — детектора нет (грузится), Predictor применит прежнее правило; "" — раскладку сейчас не проверяем.
@@ -519,6 +788,8 @@ class App:
             return None
         if self._layout_blocked():
             return ""
+        if manual:  # ручная клавиша: явная просьба, «нижняя граница» от отката её не останавливает (T-155)
+            return self.buf[-LAYOUT_TAIL:]
         return self.buf[max(0, self.layout_floor - self.buf_off):][-LAYOUT_TAIL:]
 
     def _later(self, ms: int, fn, *args):
@@ -577,6 +848,7 @@ class App:
             self._switch(fix.to_cyr, row)  # «main b stable»: «b» исправлено задним числом, окно уже в нужной
         elif row is not None:
             row["switch_ok"] = True
+        self._remember()
         self.buf = self.buf[:max(0, len(self.buf) - fix.erase)]
         self._append(fix.insert)
         self.sync_due = self.pending_reload = False  # поле ещё обрабатывает замену: сверять с ним рано
@@ -593,12 +865,15 @@ class App:
             return
         if self.pending_reload:
             self._sync_field()  # контекст после клика: сначала настоящий текст поля
+        part, self.inword = getattr(self, "inword", None), None
         text = self._layout_text()
         fix = self.layout.detect(text) if text else None
         if not fix or not (fix.auto and fix.closed):
+            if part is not None:
+                self._rearm_inword(part)
             return
         field = self.caret.text_before_caret(fix.erase + SYNC_LAG + 1)
-        if field and not field_agrees(self.buf, field, self._sync_lag()):
+        if field and not self._field_ok(field):
             log.debug("автозамена раскладки пропущена: поле не совпадает с буфером")
             if DEBUG:
                 log.debug("  буфер %r, поле %r", self.buf[-16:], field[-16:])
@@ -607,12 +882,103 @@ class App:
             return  # сторож гейта уже отпустил набранное после разделителя: стирать вслепую нельзя
         if self._typed_ahead():
             return
+        # отмена считается отказом от слова (две — в исключения) только там, где поле сверяется с набором:
+        # в терминале и при выключенной сверке Backspace после замены ничего не подтверждает (T-105)
+        trusted = self.sync_ok and self.exe not in TERMINAL_EXES
+
         def arm(prev):  # Backspace, придержанный с пробела, повторится в конце вставки — он уже отмена
-            self.undo = {"fix": fix, "prev": prev or self.pair.hkl(not fix.to_cyr), "end": self._end()}
+            self.undo = {"fix": fix, "prev": prev or self.pair.hkl(not fix.to_cyr), "end": self._end(),
+                         "trusted": trusted}
             self.shared.undo_armed = True
 
         self._apply_layout(fix, "auto", before_insert=arm)
         log.debug("автозамена раскладки (%s слов)", fix.words)
+
+    def _rearm_inword(self, part: dict):
+        """Слово, исправленное посреди набора, дописано: отмена двумя Backspace — как после замены на пробеле."""
+        done = self.buf[max(0, part["start"] - self.buf_off):]
+        fix = part["fix"]
+        rest = done[len(fix.insert):-1]
+        if part["start"] < self.buf_off or not done.startswith(fix.insert) or any(c.isspace() for c in rest):
+            return
+        orig = fix.original + self.layout.keys.convert(rest, not fix.to_cyr) + done[-1]
+        full = dc_replace(fix, erase=len(orig), insert=done, original=orig, closed=True)
+        self.undo = {"fix": full, "prev": part["prev"], "end": self._end(),
+                     "counted": (fix.erase, len(fix.insert)),  # в статистику попало только начало слова
+                     "trusted": self.sync_ok and self.exe not in TERMINAL_EXES}
+        self.shared.undo_armed = True
+
+    def _layout_inword(self, ch: str):
+        """Автозамена посреди слова (T-176): начало слова однозначно набрано не в той раскладке — переводим его и
+        переключаем окно, не дожидаясь пробела. Следующие клавиши придерживаем на время решения; если новые уже ушли
+        в окно, пропускаем: решим на следующей букве."""
+        if (not getattr(self.cfg, "layout_inword", True) or ch.isspace() or self._layout_mode() != "auto"
+                or self.layout is None or self.pair is None or not self.pair.ok or self._auto_off()
+                or self.pending_reload):
+            return
+        text = self._layout_text()
+        fix = self.layout.detect_inword(text) if text else None
+        if not fix or self._undone_inword(fix.original.split()[-1].lower()):
+            return  # это слово уже отменяли: до пробела не трогаем
+        sh = self.shared
+        hold = getattr(self.hook, "hold_input", None)
+        if hold is not None and not hold(sh.handling_seq):
+            return
+        try:
+            field = self.caret.text_before_caret(fix.erase + self._sync_lag() + 1)
+            if field and not self._field_ok(field):
+                log.debug("замена посреди слова пропущена: поле не совпадает с буфером")
+                return
+            if sh.gate_expired or self._typed_ahead():
+                return
+
+            def arm(prev):
+                # обрывок слова в исключения не годится: отмену не считаем
+                self.undo = {"fix": fix, "prev": prev or self.pair.hkl(not fix.to_cyr), "end": self._end(),
+                             "trusted": False}
+                self.inword = {"start": self._end() - len(fix.insert), "fix": fix, "prev": self.undo["prev"]}
+                sh.undo_armed = True
+
+            self._apply_layout(fix, "auto", before_insert=arm)
+            log.debug("автозамена раскладки посреди слова (%s слов)", fix.words)
+        finally:
+            if hold is not None:
+                self.hook.release_held()
+
+    def _undone_inword(self, start: str) -> bool:
+        """Начало слова совпадает с отменённым. Отменить могли и обрывок («cgti»): его продолжение — то же слово.
+        Короткие слова цепочки («yt») продолжением не считаем: с них начинается слишком много других слов."""
+        least = self.layout.p.inword_letters
+        return any(w.startswith(start) or (len(w) >= least and start.startswith(w))
+                   for w in getattr(self, "undone_words", ()))
+
+    def _layout_enter(self):
+        """Enter при автозамене (T-158): последнее слово исправить без пробела после него.
+
+        Хук придержал сам Enter и повторит его после решения; отмену Backspace не взводим: сообщение уже уйдёт.
+        """
+        if (self._layout_mode() != "auto" or self.layout is None or self.pair is None or not self.pair.ok
+                or self._auto_off() or self.password):
+            return
+        if self.pending_reload:
+            self._sync_field()
+        text = self._layout_text()
+        fix = self.layout.detect_end(text) if text else None
+        if not fix or not fix.auto:
+            return
+        if self._undone_before(fix.original):
+            log.debug("исправление перед Enter пропущено: это слово уже отменяли")
+            return
+        field = self.caret.text_before_caret(fix.erase + SYNC_LAG + 1)
+        if field and not self._field_ok(field):
+            log.debug("исправление перед Enter пропущено: поле не совпадает с буфером")
+            return
+        if self.shared.gate_expired:
+            return  # сторож уже отпустил Enter: сообщение могло уйти
+        if self._typed_ahead():
+            return
+        self._apply_layout(fix, "auto")
+        log.debug("автозамена раскладки перед Enter (%s слов)", fix.words)
 
     def _typed_ahead(self) -> bool:
         """В окно уже ушли нажатия новее того, по которому решаем (T-174): стирание по буферу снесло бы их, а
@@ -635,6 +1001,7 @@ class App:
         if u is None or u["end"] != self._end():
             send_key(VK_BACK, extra=MAGIC)  # отменять уже нечего — это был обычный Backspace
             return self._handle("bs")
+        self.inword = None
         fix = u["fix"]
         if not u.get("soft") and fix.insert and not fix.insert[-1].isalnum() and len(fix.insert) > 1:
             send_key(VK_BACK, extra=MAGIC)
@@ -646,18 +1013,27 @@ class App:
             self.shared.undo_armed = True
             return True
         fix = u["fix"]
+        words = u.get("full", fix).original.lower().split()
+        self.undone_words = (getattr(self, "undone_words", []) + words)[-50:]  # только в памяти, до выхода
         full = u.get("full", fix)  # исправление целиком, с разделителем: для журнала, статистики и исключений
         self._hide()
-        self._switch_hkl(u["prev"])  # до вставки: придержанные нажатия повторятся уже в прежней раскладке
+        if not u.get("typo"):
+            self._switch_hkl(u["prev"])  # до вставки: придержанные нажатия повторятся уже в прежней раскладке
         self.buf = self.buf[:max(0, len(self.buf) - len(fix.insert))]
         self._append(fix.original)
         self.layout_floor = self._end()  # отменённое детектор больше не трогает
         self.sync_due = False
         self._insert(fix.original, erase=len(fix.insert))
+        if u.get("typo"):
+            self._typo_undone(u)
+            return True
         info = layout_info(full.original, full.to_cyr, full.words, self._layout_mode(), "auto")
         self.usage.layout_done("undone", info, self.exe)
-        self.stats.layout_fixed(full.erase, len(full.insert), undo=True)
-        self._count_reject(full, info)
+        self.stats.layout_fixed(*u.get("counted", (full.erase, len(full.insert))), undo=True)
+        if u.get("trusted", True):
+            self._count_reject(full, info)
+        else:
+            log.debug("отмена автозамены без сверки поля: в исключения не считаю")
         return True
 
     def _never_words(self, original: str) -> list[str]:
@@ -752,7 +1128,7 @@ class App:
             self.manual = {"t": time.time(), "insert": conv, "original": sel, "to_cyr": to_cyr,
                            "words": len(sel.split()), "prev": prev, "fg": self.fg}
             return True
-        text = self._layout_text()
+        text = self._layout_text(manual=True)
         fix = det.convert_last(text) if text else None
         if fix is None or fix.insert == fix.original:
             return True
@@ -913,6 +1289,7 @@ class App:
 
     def _handle(self, kind: str, *args) -> bool:
         """→ True, если событие могло изменить текст (тогда LLM спрашиваем заново)."""
+        self._remember()
         if kind != "layout_undo":
             self._disarm_undo()  # любое событие, кроме самой отмены, закрывает окно отмены автозамены
         if kind != "layout_key":
@@ -977,19 +1354,30 @@ class App:
             self.stats.typed()
             self.usage.char(ch)
             self._miss_char(ch)
-            if not re.match(rf"[{WORD_CH}\-'’]", ch):
+            if not re.match(rf"[{WORD_CH}\-'’@]", ch):  # «name@» — начало адреса почты, не слово (T-180)
                 self._learn(self.buf)
             self._append(ch)
             self.keyed = (self.keyed + ch)[-TERMINAL_LAG:]
             self.dismissed = False
             self._layout_auto(ch)
+            self._layout_inword(ch)
+            self._typo_auto(ch)
+            self._self_fix(ch)
         elif kind == "bs":
+            self.inword = None
+            if getattr(self.cfg, "typo_dev_log", False) and getattr(self, "erase", None) is None:
+                self.erase = [self.buf, self.buf_off, self._end()]
             self._miss_bs(self.buf[-1:])
             self.buf = self.buf[:-1]
             self.keyed = self.keyed[:-1]
             self._unlearn_if_erased()
+            if getattr(self, "erase", None) is not None:
+                self.erase[2] = min(self.erase[2], self._end())
             self.usage.bs()
             self.dismissed = False
+        elif kind == "enter_fix":
+            self._layout_enter()  # хук придержал Enter: решить по последнему слову, Enter повторится после
+            return True
         elif kind == "enter":
             # буфер не стираем: предыдущие абзацы и сообщения — контекст для LLM
             self._learn(self.buf)
@@ -999,6 +1387,10 @@ class App:
             self.need_check = True
             self.anchor = None
             self.dismissed = False
+            self.erase = None
+            self.keyed = ""  # набранное до Enter в новой строке поля не стоит: с ним пересверка не сходилась (T-176)
+            if self.exe in TERMINAL_EXES:
+                self.sync_ok, self.sync_miss = True, 0  # новая строка ввода: сверке новая попытка
         elif kind == "reset":
             if args and args[0] == "ctrl-bs" and self.learned and self._end() - self.learned[0] <= 1:
                 # Ctrl+Backspace сразу после выученного слова (принятой подсказки) стирает его целиком: откатить счёт
@@ -1008,6 +1400,7 @@ class App:
             self.usage.reset(args[0] if args else "")
             self._reset_buf()
             self.keyed = ""
+            self.inword = None
             self.need_check = True
             self.pending_reload = False
         elif kind == "dismiss":
@@ -1044,8 +1437,10 @@ class App:
         """Другой текст вместо прежнего: старые ответы LLM, позиция каретки и показанные подсказки к нему не относятся."""
         self.buf_off += len(self.buf) + 1
         self.buf = text[-BUF_MAX:]
+        self.erase = None
         self.anchor = None
         self.hold = None
+        self.recent = None     # прежние состояния к новому тексту не относятся
         self.history.clear()
 
     def _accept(self, word: bool = False, vk: int = VK_TAB, sid: int | None = None):
@@ -1515,6 +1910,8 @@ class App:
         """
         reload, self.pending_reload = self.pending_reload, False
         self.sync_due = False
+        if not reload and time.perf_counter() < getattr(self, "settle_until", 0.0):
+            return  # терминал ещё перерисовывает замену: старый текст поля испортил бы буфер
         if not self.sync_ok or self.password or self.blocked or not self.shared.enabled:
             return
         field = self.caret.text_before_caret(self.cfg.context_read_chars if reload else SYNC_CHARS)
@@ -1534,6 +1931,8 @@ class App:
         if field_agrees(self.buf, field, lag, ahead=lag):
             self.sync_miss = 0
             return
+        if self._field_stale(field):
+            return  # поле ещё показывает стёртую букву или текст до замены: сверим на следующем нажатии
         self.sync_miss += 1
         if self.sync_miss >= SYNC_GIVE_UP:
             self.sync_ok = False
@@ -1547,6 +1946,27 @@ class App:
             log.debug("  буфер %r, поле %r, полное %r", self.buf[-16:], field[-16:], full[-16:])
         self._reset_buf(field_merge(self.buf, full, self._sync_lag(), self.keyed))
         self.usage.reset("resync")
+
+    def _remember(self):
+        """Конец буфера перед изменением: поле, отставшее от набора, показывает одно из этих состояний."""
+        if getattr(self, "recent", None) is None:
+            self.recent = deque(maxlen=RECENT_MAX)
+        tail = self.buf[-SYNC_CHARS:]
+        if tail and (not self.recent or self.recent[-1][1] != tail):
+            self.recent.append((time.perf_counter(), tail))
+
+    def _field_stale(self, field: str) -> bool:
+        """Поле равно недавнему состоянию буфера. Отставание в буквах (_sync_lag) покрывает только дописанное в конец,
+        а после Backspace или замены старый текст поля началом нового не является."""
+        if len(_ws_free(field)) < 3:
+            return False  # одна-две буквы совпадут с концом старого текста и случайно
+        now = time.perf_counter()
+        return any(now - t <= FIELD_STALE_S and len(_ws_free(tail)) >= 3 and field_agrees(tail, field, 0)
+                   for t, tail in getattr(self, "recent", None) or ())
+
+    def _field_ok(self, field: str) -> bool:
+        """Поле подтверждает буфер: совпадает с ним или только отстаёт."""
+        return field_agrees(self.buf, field, self._sync_lag()) or self._field_stale(field)
 
     def _sync_lag(self) -> int:
         """На сколько символов поле может отставать от набора в этом окне."""
@@ -1567,11 +1987,27 @@ class App:
         """
         self.shared.inserting = self.shared.typing = True
         self.keyed = ""  # дальше в поле наша вставка, а не набранное клавишами
+        bs_gap, settle, ch_gap = INSERT_PACE.get(self.exe or "", (0.0, 0.0, 0.002))
         try:
-            for _ in range(erase):
-                send_key(VK_BACK, extra=MAGIC)
-            send_text(text)
+            if erase and (bs_gap or settle):
+                winmm.timeBeginPeriod(1)  # sleep с точностью 1 мс, а не тик таймера ~15.6 мс
+                try:
+                    for _ in range(erase):
+                        send_key(VK_BACK, extra=MAGIC)
+                        time.sleep(bs_gap)
+                    time.sleep(settle)
+                finally:
+                    winmm.timeEndPeriod(1)
+            else:
+                for _ in range(erase):
+                    send_key(VK_BACK, extra=MAGIC)
+            if (self.exe or "") in INSERT_PACE:
+                send_text(text, gap_s=ch_gap)
+            else:
+                send_text(text)
         finally:
+            if erase and self.exe in TERMINAL_EXES:
+                self.settle_until = time.perf_counter() + TERMINAL_SETTLE_S
             self.shared.typing = False
             self.hook.release_held()
 

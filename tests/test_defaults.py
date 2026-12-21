@@ -15,6 +15,7 @@ class PredictorDefaultsTest(unittest.TestCase):
             "lex_weight": 1.0,        # D-050: словарь включён
             "lex_min_conf": 0.5,      # D-050
             "lex_min_prefix": 3,
+            "lex_max_conf": 0.9,      # D-072
             "lex_before_pub": False,
             "typo_penalty": 1.0,
             "typo_min_prefix": 3,
@@ -26,6 +27,7 @@ class PredictorDefaultsTest(unittest.TestCase):
             "min_conf_word": 0.41,
             "short_penalty": 0.02,
             "max_extra_words": 0,     # D-040
+            "ev_prior": 20.0,         # D-072
         }
         self.assertEqual({k: getattr(p, k) for k in want}, want)
         self.assertEqual(M.PUB_STEM_COVER, 0.60)  # у общей модели основа по прежнему порогу (T-115)
@@ -46,6 +48,7 @@ class ConfigDefaultsTest(unittest.TestCase):
             "rerank": True,           # D-060
             "lm": True,               # D-063
             "pub_fallback": False,    # включает _on_pub_ready после скачивания
+            "ev_prior": 20.0,         # D-072
             "pub_min_conf_word": 0.6,  # D-048
             "pub_min_conf_next": 0.6,
             "layout_mode": "suggest",

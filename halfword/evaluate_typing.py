@@ -1,7 +1,7 @@
 """Стенд набора с раскладкой окна: как человек печатает, переключая Alt+Shift, и как Halfword исправляет.
 
 python -X utf8 -m halfword.evaluate_typing [--set scenarios|mixed|public|all] [--seed 1] [--show fail|all]
-                                           [--try "a=1;b=2"] [--json]
+                                           [--enter] [--inword] [--try "a=1;b=2"] [--json]
 
 В отличие от evaluate_layout (там исправленное слово считается набранным верно и дальше «всё хорошо»), здесь
 живая модель: у окна своя раскладка, человек переключает её сам по своему представлению о ней, а Halfword
@@ -11,8 +11,8 @@ python -X utf8 -m halfword.evaluate_typing [--set scenarios|mixed|public|all] [-
 Модель человека: перед словом другого языка он нажимает переключение (Alt+Shift, две раскладки по кругу), если
 думает, что сейчас не та. Ошибки задаются метками (см. tests/fixtures/layout/scenarios.txt):
 ~ забыл нажать (думает, что нажал); ^ не переключался ради короткого слова; ! заметил и переключил сам;
-раскладка окна в начале строки может отличаться от языка первого слова. Сообщение кончается Enter:
-после последнего слова автозамены нет (как в приложении).
+раскладка окна в начале строки может отличаться от языка первого слова. С --enter сообщение кончается Enter:
+последнее слово исправляется без пробела после него (как в приложении, T-158).
 
 Итог сценария — «верно», если текст в поле совпал с задуманным. Печатаются доли по категориям; личных
 текстов стенд не читает.
@@ -71,11 +71,24 @@ def load_scenarios() -> list[Scenario]:
     return [s for s in map(parse, text.splitlines()) if s]
 
 
-def type_message(sc: Scenario, det: LayoutDetector, trace: list | None = None, enter: bool = False) -> str:
+def type_word(text: str, w: str, want_ru: bool | None, actual: bool, det: LayoutDetector, trace: list | None):
+    """Слово по буквам с автозаменой посреди слова (T-176) → (текст, раскладка окна)."""
+    for ch in w:
+        text += ch if want_ru is None or actual == want_ru else KM.convert(ch, actual)
+        f = det.detect_inword(text)
+        if f is not None:
+            text, actual = text[:len(text) - f.erase] + f.insert, f.to_cyr
+            if trace is not None:
+                trace.append((f.original, f.insert, f.to_cyr))
+    return text, actual
+
+
+def type_message(sc: Scenario, det: LayoutDetector, trace: list | None = None, enter: bool = False,
+                 inword: bool = False) -> str:
     """Набрать сообщение; после каждого пробела — автозамена детектора.
 
     enter=False: после последнего слова тоже пробел (сообщение будто продолжается — итог по всем словам);
-    enter=True: последнее слово уходит с Enter, без автозамены, как в приложении."""
+    enter=True: последнее слово уходит с Enter: исправляется без пробела после него (detect_end), как в приложении."""
     actual, belief = sc.start_ru, None
     text = ""
     n = len(sc.words)
@@ -99,8 +112,16 @@ def type_message(sc: Scenario, det: LayoutDetector, trace: list | None = None, e
         if mark == "^":
             want_ru = lw  # слово задумано на своём языке, но набрано в раскладке окна
         typed = w if want_ru is None or actual == want_ru else KM.convert(w, actual)
-        text += typed
+        if inword:
+            text, actual = type_word(text, w, want_ru, actual, det, trace)
+        else:
+            text += typed
         if i == n - 1 and enter:
+            f = det.detect_end(text)  # Enter: последнее слово исправляется без пробела (T-158), как в приложении
+            if f is not None and f.auto:
+                text = text[:len(text) - f.erase] + f.insert
+                if trace is not None:
+                    trace.append((f.original, f.insert, f.to_cyr if f.switch else None))
             break
         text += " "
         f = det.detect(text)
@@ -149,12 +170,13 @@ def make_generated(messages: list[str], seed: int) -> list[Scenario]:
     return out
 
 
-def run(scs: list[Scenario], det: LayoutDetector, show: str | None = None, enter: bool = False) -> dict:
+def run(scs: list[Scenario], det: LayoutDetector, show: str | None = None, enter: bool = False,
+        inword: bool = False) -> dict:
     by = defaultdict(lambda: [0, 0])
     fails = []
     for sc in scs:
         tr: list = []
-        got = type_message(sc, det, tr, enter)
+        got = type_message(sc, det, tr, enter, inword)
         ok = got == sc.want
         by[sc.cat][0] += 1
         by[sc.cat][1] += ok
@@ -180,7 +202,8 @@ def main(argv=None):
     ap.add_argument("--show", choices=("fail", "all"))
     ap.add_argument("--try", dest="tries", action="append", default=[])
     ap.add_argument("--json", action="store_true")
-    ap.add_argument("--enter", action="store_true", help="последнее слово с Enter, без автозамены (как в приложении)")
+    ap.add_argument("--enter", action="store_true", help="последнее слово с Enter: исправление без пробела (как в приложении)")
+    ap.add_argument("--inword", action="store_true", help="автозамена и посреди слова (настройка layout_inword)")
     args = ap.parse_args(argv)
     ru, en = Lexicon.load("ru"), Lexicon.load("en")
     det = LayoutDetector(ru, en)
@@ -200,7 +223,7 @@ def main(argv=None):
             over = {k: json.loads(v) for k, v in (x.split("=", 1) for x in spec.split(";") if x)}
             det.p = replace(Params(), **over)
             det._cache.clear()
-            r = run(scs, det, args.show, args.enter) | {"set": name, "params": over}
+            r = run(scs, det, args.show, args.enter, args.inword) | {"set": name, "params": over}
             out.append(r)
             if args.json:
                 continue

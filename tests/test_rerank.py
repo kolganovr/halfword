@@ -13,7 +13,9 @@ KNOWN_SCORE = [-1.123473,-0.442951,-3.548163,-1.322936,-2.08948,0.353469,-3.4159
 
 
 def fresh():
-    return Predictor(BaseModel.train(CORPUS), UserModel())
+    p = Predictor(BaseModel.train(CORPUS), UserModel())
+    p.ev_prior = 0.0  # игрушечный корпус: под префиксом единицы слов, поправка T-121 (ev_prior) погасила бы проверяемое
+    return p
 
 
 class HistoryTest(unittest.TestCase):

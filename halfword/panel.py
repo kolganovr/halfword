@@ -127,6 +127,9 @@ SETTINGS = [
        "Backspace стирает пробел, второй Backspace возвращает как было.",
        "enum", choices=["off", "suggest", "auto"],
        names={"off": "Выкл", "suggest": "Подсказка ⇄ (Tab)", "auto": "Исправлять сразу (Backspace — отменить)"}),
+    _s("layout_inword", "Раскладка", "Исправлять посреди слова",
+       "В режиме «Исправлять сразу» раскладка переключается с 4-й буквы, как только начало слова однозначно, "
+       "не дожидаясь пробела. Backspace сразу после замены возвращает как было.", "bool"),
     _s("layout_hotkey", "Раскладка", "Клавиша перевода раскладки",
        "Переводит последнее слово или выделенный текст; повторное нажатие возвращает как было.",
        "enum", choices=["pause", "scroll_lock", "double_shift", "none"],
@@ -134,9 +137,16 @@ SETTINGS = [
     _s("layout_auto_off", "Раскладка", "Программы без автозамены",
        "По одной на строку, например code.exe. Там само не исправляется, а подсказка ⇄ остаётся: "
        "в терминалах и редакторах кода набор часто и есть не слово.", "procs"),
+    _s("typo_mode", "Опечатки", "Исправление опечаток",
+       "«превет» → «привет» после пробела или знака препинания. Backspace сразу после замены возвращает как было; "
+       "второй раз отменили то же слово — больше его не трогаем. Статистика на вкладке «Журнал».",
+       "enum", choices=["off", "auto"], names={"off": "Выкл", "auto": "Исправлять сразу (Backspace — отменить)"}),
     _s("auto_update", "Общее", "Обновляться автоматически",
        "Каждый день в 12:00 Halfword проверяет новую версию и ставит её сам, когда вы пару минут не печатаете: "
        "перезапуск занимает несколько секунд. Выкл — на главной появится кнопка «Обновить».", "bool"),
+    _s("typo_dev_log", "Общее", "Режим разработчика: журнал исправлений опечаток",
+       "Каждое законченное слово и решение исправителя (на что заменено или почему оставлено) пишутся с текстом "
+       "в data/dev/ на этом компьютере. Для отладки исправителя; в обычной работе лучше выключить.", "bool", **ADV),
     _s("learn", "Общее", "Дообучаться на наборе", "Запоминать слова, набранные руками (кроме паролей и чёрного списка).", "bool"),
     _s("accept_key", "Общее", "Клавиша принятия", "Tab или стрелка вправо.", "enum", choices=["tab", "right"],
        names={"tab": "Tab", "right": "→ стрелка вправо"}),
@@ -408,6 +418,15 @@ def layout_periods(rows: list[dict]) -> dict:
     midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     cuts = {"today": midnight, "d7": midnight - 6 * 86400, "d30": midnight - 29 * 86400}
     return {k: usage.layout_summary([r for r in lay if r.get("t", 0) >= t]) for k, t in cuts.items()}
+
+
+def typo_periods(rows: list[dict]) -> dict:
+    """Итоги автоисправления опечаток за сегодня, 7 и 30 дней (те же границы, что у layout_periods)."""
+    from . import usage
+    ty = [r for r in rows if r.get("src") == "autofix"]
+    midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    cuts = {"today": midnight, "d7": midnight - 6 * 86400, "d30": midnight - 29 * 86400}
+    return {k: usage.typo_summary([r for r in ty if r.get("t", 0) >= t]) for k, t in cuts.items()}
 
 
 def _set_banned(app, words: list[str]):
@@ -813,6 +832,11 @@ class PanelServer:
         if path == "/api/layout":
             return {"state": call_main(app, lambda: layout_state(app)),
                     "periods": layout_periods(self.usage_rows(30))}
+        if path == "/api/typo":
+            from . import usage
+            rows = self.usage_rows(30)
+            return {"mode": getattr(app.cfg, "typo_mode", "off"), "periods": typo_periods(rows),
+                    "daily": usage.typo_daily(rows, 30)}
         if path == "/api/dict":
             prefix = q.get("prefix", "")
             return call_main(app, lambda: dict_payload(app, prefix))

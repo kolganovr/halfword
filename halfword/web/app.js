@@ -829,6 +829,37 @@ function layoutSec(L) {
     small.length ? h("p", { class: "small muted after" }, small.join(" · ")) : null);
 }
 
+// автоисправление опечаток по строкам журнала src = "autofix": /api/typo (usage.typo_summary, typo_daily); слов в ответе нет
+function typoSec(d) {
+  const P3 = [["Сегодня", d.periods.today], ["7 дней", d.periods.d7], ["30 дней", d.periods.d30]];
+  const M = d.periods.d30;
+  if (!M.n) return d.mode === "auto" ? sec("Исправление опечаток", "включено", h("p", { class: "muted" }, "За 30 дней исправлений не было.")) : null;
+  const share = (x, n) => (n ? pct(x / n) : "—");
+  const r = (name, f, sub) => h("tr", { class: sub ? "sub" : "" }, h("td", {}, name), P3.map(([, s]) => h("td", { class: "n" }, f(s))));
+  const table = h("div", { class: "scroll" }, h("table", { class: "tbl" },
+    h("thead", {}, h("tr", {}, h("th", {}, ""), P3.map(([n]) => h("th", { class: "n" }, n)))),
+    h("tbody", {},
+      r("Исправлено", s => num(s.fixed)),
+      r("Отменено Backspace", s => num(s.undone)),
+      r("Доля отмен", s => share(s.undone, s.fixed)),
+      r("Ушло в исключения", s => num(s.never), true))));
+  const top = Math.max(1, ...d.daily.map(x => x.fixed));
+  const fmt = day => { const [, m, dd] = day.split("-"); return `${+dd}.${m}`; };
+  const bars = h("div", { class: "tbars", role: "img", "aria-label": "Исправлено и отменено по дням за 30 дней" },
+    d.daily.map((x, i) => h("div", { class: "tb", title: `${fmt(x.day)}: исправлено ${x.fixed}, отменено ${x.undone}` },
+      h("i", { style: `height:${x.fixed / top * 100}%` }, x.undone ? h("b", { style: `height:${Math.min(1, x.undone / Math.max(1, x.fixed)) * 100}%` }) : null),
+      i % 5 === 0 || i === d.daily.length - 1 ? h("span", {}, i === d.daily.length - 1 ? "сегодня" : fmt(x.day)) : null)));
+  const lenNames = { "1-2": "1-2 буквы", "3-4": "3-4 буквы", "5+": "5 и больше" };
+  const small = [
+    Object.keys(M.by_len).length ? "по длине слова: " + Object.entries(M.by_len).map(([k, v]) => `${lenNames[k] || k} ${num(v.fixed)} (отмен ${share(v.undone, v.fixed)})`).join(", ") : null,
+    M.apps.length ? "по программам: " + M.apps.map(a => `${a.app} ${num(a.fixed)}${a.undone ? ` (отмен ${num(a.undone)})` : ""}`).join(", ") : null,
+    d.mode !== "auto" ? "сейчас выключено, включить можно в настройках" : null,
+  ].filter(Boolean);
+  return sec("Исправление опечаток", h("span", {}, h("i", { class: "lg-fix" }), "исправлено ", h("i", { class: "lg-undo" }), "отменено"),
+    table, bars, small.length ? h("p", { class: "small muted after" }, small.join(" · ")) : null,
+    h("p", { class: "small after" }, h("a", { class: "btn sm ghost", href: "#settings:typo_mode" }, "Настройки")));
+}
+
 async function usage() {
   let days = 7;
   const box = h("div", {});
@@ -842,10 +873,11 @@ async function usage() {
     try { await load(); } catch (e) { toast(e.message, true); } finally { box.classList.remove("loading"); }
   }
   async function load() {
-    const [u, bl] = await Promise.all([api("/api/usage?days=" + days), api("/api/blacklist")]);
+    const [u, bl, ty] = await Promise.all([api("/api/usage?days=" + days), api("/api/blacklist"), api("/api/typo").catch(() => null)]);
     const L = u.layout && u.layout.n ? u.layout : null;
-    if (!u.total && !L) { box.replaceChildren(empty("За этот период в журнале пусто", "Поработайте с включёнными подсказками — исходы появятся здесь.")); return; }
-    if (!u.total) { box.replaceChildren(layoutSec(L)); return; }  // были только исправления раскладки
+    const T = ty ? typoSec(ty) : null;
+    if (!u.total && !L) { put(box, T || empty("За этот период в журнале пусто", "Поработайте с включёнными подсказками — исходы появятся здесь.")); return; }
+    if (!u.total) { put(box, layoutSec(L), T); return; }  // были только исправления раскладки и опечаток
     const srcName = k => (u.sources.find(s => s.src === k) || {}).name || k;
     const part = [];
 
@@ -898,6 +930,7 @@ async function usage() {
       part.push(fixSec);
     }
     if (L) part.push(layoutSec(L));
+    if (T) part.push(T);
     part.push(sec("По программам", null, h("div", { class: "scroll" }, h("table", { class: "tbl" },
       h("thead", {}, h("tr", {}, h("th", {}, "Программа"), h("th", { class: "n" }, "Показано"), h("th", { class: "n" }, "Принято"), h("th", { class: "w" }, ""),
         h("th", {}, "Источники, принято / показано"), h("th", {}, ""))),
@@ -1117,7 +1150,7 @@ async function dict() {
     found.textContent = d.total ? `найдено ${num(d.found)} из ${num(d.total)} · показаны самые частые, до 200` : "";
     wordsBox.replaceChildren(d.words.length ? h("table", { class: "tbl" },
       h("thead", {}, h("tr", {}, h("th", { class: "w" }, "Слово"), h("th", { class: "n" }, "Раз набрано"), h("th", {}, ""))),
-      h("tbody", {}, d.words.map(w => h("tr", {}, h("td", { class: "w mono" }, w.word), h("td", { class: "n" }, num(w.n)),
+      h("tbody", {}, d.words.map(w => h("tr", {}, h("td", { class: "w mono" }, w.word), h("td", { class: "n" }, num(Math.max(1, Math.round(w.n)))),
         h("td", { class: "row-act" }, h("div", { class: "actions" },
           h("button", { class: "link", title: "Стереть из ваших слов; вернётся, если наберёте снова", onclick: async () => {
             if (await ask(`Забыть «${w.word}» — слово и сочетания с ним? Если наберёте его снова, оно опять запомнится.`, "Забыть", true)) {

@@ -20,6 +20,7 @@ PUB = ["Кошка спит на диване. Кошка спит на окне
 def pair(user=None):
     own = Predictor(BaseModel.train(OWN), user or UserModel())
     own.pub = Predictor(BaseModel.train(PUB), own.user)
+    own.ev_prior = own.pub.ev_prior = 0.0  # игрушечный корпус: под префиксом единицы слов, поправка T-121 (ev_prior) погасила бы проверяемое
     return own
 
 
@@ -65,6 +66,7 @@ class BenchPubTest(unittest.TestCase):
             cfg = C.Config()
             cfg.pub_fallback, cfg.pub_model = True, str(path)
             cfg.pub_min_conf_word = 0.3
+            cfg.ev_prior = 0.0  # игрушечный корпус: под префиксом единицы слов, поправка T-121 (ev_prior) погасила бы проверяемое
             p = B.make_predictor(BaseModel.train(OWN), cfg, {"pub.min_conf_next": 0.7})
             self.assertIsNotNone(p.pub)
             self.assertIs(p.pub.user, p.user)

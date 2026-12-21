@@ -138,7 +138,9 @@ class NegativeTest(unittest.TestCase):
         self.assertIsNotNone(self.det.detect("ghbdtn "))
 
     def test_no_second_fix_after_correction(self):
-        self.assertIsNone(self.det.detect("привет как дела "))
+        fixed = self.det.detect("ghbdtn rfr ltkf ")
+        self.assertEqual(fixed.insert, "привет как дела ")
+        self.assertIsNone(self.det.detect(fixed.insert))   # исправленное повторно не исправляется
 
     def test_english_word_with_final_period(self):
         # «.» — клавиша «ю», а «ше» + «ю» = «шею»: точка после английского слова — обычная пунктуация
@@ -467,6 +469,30 @@ class TechTokenTest(unittest.TestCase):
         self.assertEqual(self.fixed("константа ЬФЧ_ЫШЯУ "), "MAX_SIZE ")
         self.assertEqual(self.fixed("файл Ё.юзкщашду "), "~/.profile ")
 
+    def test_slash_command(self):
+        # T-181: «/» в русской раскладке — точка; команда в начале строки и посреди фразы
+        self.assertEqual(self.fixed(".рудз "), "/help ")
+        self.assertEqual(self.fixed(".сщьзфсе "), "/compact ")
+        self.assertEqual(self.fixed("сделай .сдуфк "), "/clear ")
+        f = self.det.detect_end(".рудз")
+        self.assertEqual((f.insert, f.erase, f.auto), ("/help", 5, True))
+        for s in ("конец .это ", "ну ...привет ", ".рф ", "сайт .ру ", "/help ", "...рудз "):
+            self.assertIsNone(self.fixed(s), s)
+
+    def test_slash_command_after_learned_mistake(self):
+        # «рудз» выучилось из прошлых таких же ошибок, а «help» в своих текстах намного чаще
+        counts = {"рудз": 5, "help": 490}
+        det = LayoutDetector(ru=self.det.ru, en=self.det.en, known=lambda w: counts.get(w, 0))
+        f = det.detect("надо открыть .рудз ")
+        self.assertEqual((f.insert, f.auto), ("/help ", True))
+
+    def test_email_in_russian_layout(self):
+        # «@» в русской раскладке — «"» (Shift+2), точка — «ю»
+        self.assertEqual(self.fixed('мой адрес шмфтюеуые77"ьфшдюсщь '), "ivan.test77@mail.com ")
+        self.assertEqual(self.fixed('ьфшд шмфт"зщыеюкг '), "mail ivan@post.ru ")
+        for s in ('он сказал"привет" ', 'шмфт"ьфшдюрфр '):
+            self.assertIsNone(self.fixed(s), s)
+
     def test_caps_gibberish(self):
         self.assertEqual(self.fixed("апи вернул ОЫЩТ "), "JSON ")
 
@@ -484,8 +510,54 @@ class TechTokenTest(unittest.TestCase):
     def test_slang_after_russian_word(self):
         self.assertEqual(self.fixed("ну v,? gjpdjybv "), "мб, позвоним ")  # раскладка сбилась после «ну»
 
-    def test_slang_not_after_english_word(self):
-        self.assertEqual(self.fixed("call v,? gjpdjybv "), "позвоним ")  # слева английское: «v,» не трогаем
+    def test_slang_with_punctuation_after_english_word(self):
+        # «v,?» английским словом не бывает: берём и после английского слова (T-157)
+        self.assertEqual(self.fixed("call v,? gjpdjybv "), "мб, позвоним ")
+
+    def test_plain_english_word_before_chain_stays(self):
+        self.assertEqual(self.fixed("call of gjpdjybv "), "позвоним ")  # «of» без знаков может быть английским
+
+    def test_inword_auto(self):
+        """Посреди слова: с 4-й буквы, только однозначное, с короткими словами слева; верный набор не трогаем."""
+        self.assertIsNone(self.det.detect_inword("ghb"))
+        f = self.det.detect_inword("lf ghbd")
+        self.assertEqual((f.erase, f.insert, f.auto, f.closed), (7, "да прив", True, False))
+        self.assertEqual(self.det.detect_inword("d еуые").insert, "в test")
+        for text in ("ghbdtn ", "type c", "stre", "прив", "kube", "dock", "сждл"):
+            self.assertIsNone(self.det.detect_inword(text), text)
+
+    def test_inword_by_letters_when_not_in_lexicon(self):
+        """Слова нет в словаре: с 5-й буквы, если набранное на английское не похоже, а перевод похож на русское."""
+        self.assertEqual(self.det.ru.zipf("тупляет"), 0)
+        self.assertIsNone(self.det.detect_inword("negk"))
+        f = self.det.detect_inword("negkz")
+        self.assertEqual((f.erase, f.insert, f.auto, f.closed), (5, "тупля", True, False))
+        for text in ("kubectl", "nginx", "systemctl", "kwargs", "тупляю", "ывапр"):
+            for i in range(4, len(text) + 1):
+                self.assertIsNone(self.det.detect_inword(text[:i]), text[:i])
+
+    def test_inword_clean_texts_untouched(self):
+        for name in ("clean_ru", "clean_en", "hard_ru", "hard_en"):
+            path = Path(__file__).parent / "fixtures" / "layout" / f"{name}.txt"
+            for line in path.read_text(encoding="utf-8").splitlines():
+                for i in range(4, len(line) + 1):
+                    self.assertIsNone(self.det.detect_inword(line[:i]), line[:i])
+
+    def test_open_word_takes_wrong_layout_chain_to_the_left(self):
+        # T-154: Tab на «ghbdtn ltkf» исправляет всю цепочку, а не только последнее слово
+        f = self.det.detect("ghbdtn ltkf")
+        self.assertEqual((f.original, f.insert, f.erase, f.closed), ("ghbdtn ltkf", "привет дела", 11, False))
+        f = self.det.detect("мы сказали ghbdtn ltkf")
+        self.assertEqual((f.original, f.insert), ("ghbdtn ltkf", "привет дела"))
+
+    def test_open_word_leaves_right_word_to_the_left(self):
+        f = self.det.detect("hello ltkf")
+        self.assertTrue(f is None or f.original == "ltkf")
+
+    def test_comma_is_sign_or_letter_by_context(self):
+        # T-156: запятая после слова — знак, если без неё слово русское; «хлеб» — буква «б»
+        self.assertEqual(self.det.convert_last("ghbdtn, rfr").insert, "привет, как")
+        self.assertEqual(self.det.convert_last("[kt,").insert, "хлеб")
 
     def test_of_is_shcha_before_russian(self):
         self.assertEqual(self.fixed("of ghble? "), "ща приду, ")
@@ -505,11 +577,36 @@ class TypingScenariosTest(unittest.TestCase):
         det = LayoutDetector(Lexicon.load("ru"), Lexicon.load("en"))
         r = E.run(E.load_scenarios(), det)
         self.assertEqual(r["clean_spoiled"], 0)
-        self.assertGreaterEqual(r["errors_fixed"], 0.95)
+        self.assertGreaterEqual(r["errors_fixed"], 0.968)   # замер 10.12: 68/70 = 0.971 (минус 0.3 п.п., D-066)
         from halfword.mixed_text import mixed_messages
         r = E.run(E.make_generated(mixed_messages(1), 1), det)
         self.assertEqual(r["clean_spoiled"], 0)
-        self.assertGreaterEqual(r["errors_fixed"], 0.88)
+        self.assertGreaterEqual(r["errors_fixed"], 0.911)   # замер 10.12: 0.914
+
+    def test_scenarios_with_enter(self):
+        """T-158: сообщение кончается Enter, последнее слово исправляется так же, как перед пробелом."""
+        from halfword import evaluate_typing as E
+        from halfword.mixed_text import mixed_messages
+        det = shared()
+        for scs, floor in ((E.load_scenarios(), 0.968), (E.make_generated(mixed_messages(1), 1), 0.9)):
+            r = E.run(scs, det, enter=True)
+            self.assertEqual(r["clean_spoiled"], 0)
+            self.assertGreaterEqual(r["errors_fixed"], floor)
+
+
+class DetectEndTest(unittest.TestCase):
+    """T-158: detect_end решает по последнему слову перед Enter, пробел после него не вставляет."""
+
+    def test_last_word_fixed_without_space(self):
+        f = shared().detect_end("ghbdtn")
+        self.assertIsNotNone(f)
+        self.assertEqual((f.insert, f.erase, f.original, f.auto), ("привет", 6, "ghbdtn", True))
+        f = shared().detect_end("с docker на ыукмук")
+        self.assertEqual((f.insert, f.erase), ("server", 6))
+
+    def test_nothing_to_fix(self):
+        for text in ("", "привет", "hello world", "ghbdtn ", "привет "):
+            self.assertIsNone(shared().detect_end(text), text)
 
 
 class PersonalLatinTest(unittest.TestCase):
@@ -523,11 +620,18 @@ class PersonalLatinTest(unittest.TestCase):
         base = shared()
         return LayoutDetector(ru=base.ru, en=base.en, known=lambda w: counts.get(w, 0))
 
+    def test_known_email_still_auto(self):
+        det = self.det({"ivan.test77@mail.com": 3})
+        f = det.detect('мой адрес шмфтюеуые77"ьфшдюсщь ')
+        self.assertEqual((f.insert, f.auto), ("ivan.test77@mail.com ", True))
+
     def test_learned_garbage_does_not_auto_fix(self):
         det = self.det({"ivsutxrf": 2})
         for text in ("шмыгечка ", "привет шмыгечка "):
             f = det.detect(text)
             self.assertFalse(f is not None and f.auto, (text, f))
+        f = det.detect_end("привет шмыгечка")
+        self.assertFalse(f is not None and f.auto, f)
 
     def test_dictionary_targets_still_auto(self):
         det = self.det({"ivsutxrf": 2, "server": 3})

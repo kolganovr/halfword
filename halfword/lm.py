@@ -23,7 +23,9 @@ WEIGHTS = HOME / "lm_t.hwl"  # tiny (D-063): экономия как у small (l
 
 # как model.WORD_RE / SENT_SPLIT_RE (проверяет tests/test_lm.py); импорт из model здесь дал бы цикл
 WORD_CH = r"0-9A-Za-zÀ-ÿА-Яа-яЁё"
-WORD_RE = re.compile(rf"[{WORD_CH}]+(?:[-'’][{WORD_CH}]+)*")
+_LOCAL = rf"[{WORD_CH}_+-]+(?:\.[{WORD_CH}_+-]+)*@"
+EMAIL_RE = re.compile(rf"{_LOCAL}[{WORD_CH}-]+(?:\.[{WORD_CH}-]+)+")  # адрес почты — одно слово
+WORD_RE = re.compile(rf"{EMAIL_RE.pattern}|[{WORD_CH}]+(?:[-'’][{WORD_CH}]+)*")
 SENT_SPLIT_RE = re.compile(r"[.!?…\n;:]+")
 BOS, NUM = "<s>", "<num>"
 CTX = 24        # слов контекста: 24 и 48 дают одно и то же (замер)
@@ -36,8 +38,11 @@ MAXC = 256
 
 def doc_words(text: str) -> list[str]:
     out: list[str] = []
+    if "@" in text:  # точки адреса почты предложение не делят
+        text = EMAIL_RE.sub(lambda m: m.group(0).replace(".", "\x00"), text)
     for sent in SENT_SPLIT_RE.split(text):
-        toks = [t for t in WORD_RE.findall(sent) if len(t) <= 30]
+        toks = [t.replace("\x00", ".") for t in WORD_RE.findall(sent.replace("\x00", "."))
+                if len(t) <= 30]
         if toks:
             out.append(BOS)
             out.extend(NUM if t.isdigit() else t.lower() for t in toks)

@@ -5,7 +5,7 @@ python -X utf8 -m halfword.bench --save-baseline    # записать базу
 python -X utf8 -m halfword.bench --set k=4          # гипотеза: атрибуты Predictor (база не обновляется)
 python -X utf8 -m halfword.bench --notes <папка>    # добавить корпус заметок (каждый 10-й файл — проверка)
 python -X utf8 -m halfword.bench --speed            # задержка suggest на фразе: base_model.pkl + user_model.json
-python -X utf8 -m halfword.bench --synthetic        # то же на выдуманном корпусе, база в tests/fixtures/
+python -X utf8 -m halfword.bench --synthetic        # то же на открытом корпусе (Tatoeba, tests/fixtures/), база там же
 python -X utf8 -m halfword.bench --noise 0.03       # на отложенном тексте 3% слов с синтетическими опечатками
 
 Отложенная выборка — по времени: последние 10% сообщений Claude Code и Telegram. Граница и конец выборки
@@ -18,6 +18,7 @@ python -X utf8 -m halfword.bench --noise 0.03       # на отложенном 
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import pickle
 import random
@@ -43,6 +44,7 @@ HOLDOUT_SHARE = 0.1
 NOTES_EVERY = 10
 CHARS = 50_000            # потолок проверочного текста на корпус
 TOL_SAVED = 0.2           # п.п. экономии
+TOL_NET = 0.2             # п.п. чистой экономии вживую (с ценой взгляда на непринятые показы, T-159)
 TOL_PREC = 1.0            # п.п. доли верных
 TOL_FIX = 1.0             # п.п. доли исправленных опечаток (с шумом)
 TOL_FALSE = 0.5           # ложных замен на 1000 слов (с шумом)
@@ -50,13 +52,15 @@ TOL_P95 = 0.2             # +20% к p95 suggest (и не меньше 0.2 мс �
 SPEED_PHRASE = ("Сегодня я хочу написать короткое сообщение про работу и потом проверить "
                 "как это всё работает на практике")
 FIXTURE = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "bench_baseline.json"
+# открытый корпус храповика (T-138): предложения Tatoeba, CC BY 2.0 FR; собирает tools/make_bench_corpus.py
+OPEN_CORPUS = FIXTURE.with_name("bench_open_ru.tsv.gz")
 
 
 def data_baseline() -> Path:
     return Path(C.DATA_DIR) / "bench_baseline.json"
 
 
-# --- выдуманный корпус: для теста-храповика и отладки без личных данных ---
+# --- выдуманный корпус из шаблонов: золотой тест подсказок и тесты обучения (храповик стенда — на open_messages) ---
 _SLOTS = {
     "greet": ["привет", "добрый день", "доброе утро", "здравствуйте", "салют"],
     "q": ["как дела", "как ты", "что нового", "как прошло", "ты где", "всё в силе"],
@@ -121,6 +125,22 @@ def synthetic_messages(style: str, n: int, seed: int = 1) -> list[tuple[datetime
     return out
 
 
+_OPEN: dict[str, list[str]] = {}
+
+
+def open_messages(style: str, n: int | None = None) -> list[tuple[datetime, str]]:
+    """Первые n сообщений стиля chat или work из открытого корпуса (настоящие предложения Tatoeba, T-138):
+    (время, текст), старые первыми. Время выдумано, шаг 7 минут, как у synthetic_messages."""
+    if not _OPEN:
+        with gzip.open(OPEN_CORPUS, "rt", encoding="utf-8") as f:
+            for line in f:
+                st, _ids, text = line.rstrip("\n").split("\t", 2)
+                _OPEN.setdefault(st, []).append(text)
+    texts = _OPEN[style][:n]
+    t0 = datetime(2026, 1, 1)
+    return [(t0 + timedelta(minutes=7 * i), t) for i, t in enumerate(texts)]
+
+
 # --- корпуса ---
 def _ts(when) -> str:
     return when.isoformat() if isinstance(when, datetime) else str(when)
@@ -145,9 +165,12 @@ def load_corpora(cfg, base_split: dict | None, notes: str | None = None, synthet
                  chars: int = CHARS) -> tuple[list, dict, dict]:
     """→ (обучающие тексты [(текст, вес)], {корпус: проверочный текст}, {корпус: служебное — граница, объём})."""
     base_split = base_split or {}
-    if synthetic:
+    if synthetic == "template":  # шаблоны: золотой тест подсказок снят на них
         cl = synthetic_messages("work", 2500)
         tg = synthetic_messages("chat", 2500)
+    elif synthetic:  # открытый корпус: храповик стенда без личных данных
+        cl = open_messages("work")
+        tg = open_messages("chat")
     else:
         cl = [(when, t) for when, t in claude_messages(Path(C.CLAUDE_DIR))]
         tg = telegram_messages(Path(C.TELEGRAM_DIR))
@@ -211,6 +234,7 @@ def make_predictor(base: BaseModel, cfg, overrides: dict | None = None) -> Predi
         q.min_conf_word, q.min_conf_next, q.min_support = cfg.pub_min_conf_word, cfg.pub_min_conf_next, cfg.pub_min_support
         q.short_penalty, q.min_insert, q.next_min_tri = p.short_penalty, p.min_insert, p.next_min_tri
         q.doc_weight, q.banned = p.doc_weight, p.banned
+        q.ev_prior = p.ev_prior  # T-121: как в app._apply_pub_cfg
         q.stem_cover = PUB_STEM_COVER
         for k, v in (overrides or {}).items():
             if k.startswith("pub."):
@@ -337,6 +361,8 @@ def compare(cur: dict, base: dict) -> tuple[list[str], bool, bool]:
             bad.append(f"экономия {ds:+.2f} п.п.")
         if dp < -TOL_PREC:
             bad.append(f"верных {dp:+.2f} п.п.")
+        if "saved_net" in b and "saved_net" in m and m["saved_net"] - b["saved_net"] < -TOL_NET:
+            bad.append(f"чистая экономия {m['saved_net'] - b['saved_net']:+.2f} п.п.")
         if b["p95_ms"] and dt > max(0.2, TOL_P95 * b["p95_ms"]):
             bad.append(f"p95 {b['p95_ms']:.2f}→{m['p95_ms']:.2f} мс")
         if "fixed_ok_pct" in b and "fixed_ok_pct" in m:  # колонки шума сравниваем, только если они есть в базе

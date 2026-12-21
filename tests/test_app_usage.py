@@ -33,6 +33,8 @@ test_cfg.__test__ = False
 def make_app(d: Path, **over):
     me = A.App.__new__(A.App)
     me.cfg = test_cfg(**over)
+    if "ev_prior" not in over:
+        me.cfg.ev_prior = 0.0  # игрушечный корпус: под префиксом единицы слов, поправка T-121 (ev_prior) погасила бы проверяемое
     me.predictor = Predictor(BaseModel.train(["нужно сделать документ сегодня"] * 5), UserModel())
     for k in C.PREDICTOR_KEYS:
         setattr(me.predictor, k, getattr(me.cfg, k))
@@ -178,7 +180,7 @@ class FixSuggestionTest(unittest.TestCase):
 
     def test_accept_erases_prefix_and_adds_space(self):
         calls = []
-        with mock.patch.object(A, "send_text", side_effect=lambda t: calls.append(("text", t))),                 mock.patch.object(A, "send_key", side_effect=lambda vk, **k: calls.append(("key", vk))):
+        with mock.patch.object(A, "send_text", side_effect=lambda t, **k: calls.append(("text", t))),                 mock.patch.object(A, "send_key", side_effect=lambda vk, **k: calls.append(("key", vk))):
             self._type("Скоро кротавель")
             self.me._handle("accept")
         self.assertEqual(calls, [("key", A.VK_BACK)] * len("кротавель") + [("text", "кортавель ")])
@@ -214,7 +216,7 @@ class FixSuggestionTest(unittest.TestCase):
         with mock.patch.object(A, "send_text") as st, mock.patch.object(A, "send_key"):
             self._type("Скоро Кротавель")
             self.me._handle("accept")
-        st.assert_called_once_with("Кортавель ")
+        self.assertEqual((st.call_count, st.call_args.args), (1, ("Кортавель ",)))
 
     def test_usage_logs_fix_level(self):
         with mock.patch.object(A, "send_text"), mock.patch.object(A, "send_key"):
@@ -228,11 +230,22 @@ class FixSuggestionTest(unittest.TestCase):
 
     def test_unaccepted_fix_does_not_become_diverged_noise(self):
         self._type("Скоро кротавель")
-        self._type(" и")  # исправление не приняли, слово закончили
+        self._type(" и")  # исправление не приняли, слово закончили с опечаткой
         self.me._handle("reset", "mouse")
         self.me.usage.flush()
         rows = load(Path(self.tmp.name) / "usage.jsonl")
-        self.assertEqual([r["out"] for r in rows if r.get("lvl") == "fix"], ["lost"])
+        self.assertEqual([(r["out"], r.get("miss")) for r in rows if r.get("lvl") == "fix"], [("diverged", "word")])
+
+    def test_fix_typed_by_hand_through_app(self):
+        """T-149: стёр опечатку и дописал слово как в исправлении — исход typed."""
+        self._type("Скоро кротавель")
+        for _ in range(len("ротавель")):
+            self.me._handle("bs")
+        self._type("ортавель ")
+        self.me._handle("reset", "mouse")
+        self.me.usage.flush()
+        rows = load(Path(self.tmp.name) / "usage.jsonl")
+        self.assertEqual([r["out"] for r in rows if r.get("lvl") == "fix"], ["typed"])
 
     def test_fast_typing_filter_uses_whole_word(self):
         me = self.me

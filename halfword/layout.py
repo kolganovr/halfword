@@ -44,6 +44,7 @@ TECH_SHAPES = (
 )
 # русский сленг в начале строки: «v,? gjpdjybv» → «мб, позвоним» (T-127); переводим только в кириллицу
 SLANG = frozenset("мб хз кст пжлст пж ок спс щас ща норм плз крч оч".split())
+EMAIL_LAT_RE = re.compile(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.([A-Za-z]{2,6})")
 URLISH_RE = re.compile(r"://|^www\.|@.*\.|[\\_]|\w/\w|\.(?:com|org|net|ru|io|py|js|json|md|txt|exe|html)\b", re.I)
 
 
@@ -229,6 +230,17 @@ class Params:
     # тройкам на английское не похож (оценка ниже этой), — не автозаменой, а подсказкой: такой счёт бывает выученным
     # мусором (русское слово однажды ушло в поле английскими буквами), и автозамена по нему меняет русское слово на
     # мусор и переключает раскладку. Обычные латинские термины по буквам похожи на английские и исправляются, как раньше
+    # автозамена посреди слова, не дожидаясь пробела (T-176): букв не меньше стольких, перевод — начало слова не реже
+    # такой частоты, а набранное по буквенным тройкам на свой язык не похоже. Мягче — ловит и русские опечатки
+    inword_letters: int = 4
+    inword_z: float = 3.5
+    inword_own_max: float = -0.5
+    # слово не из словаря (сленг, новая форма) — по одним буквам, только в русский: букв не меньше стольких, набранное
+    # на английское не похоже совсем, перевод похож на русское слово (T-177). Мягче — срабатывает на опечатках; в
+    # английский не делаем: у русских слов с опечаткой ложных на порядок больше
+    inword_chars_letters: int = 5   # 0 — выключено
+    inword_chars_own_max: float = -2.5
+    inword_chars_conv_min: float = 0.5
     ru2en_personal_chars: float = -1.0  # стенд: notes R3+ 97.8% против 97.9% без правила, остальные наборы без изменений
 
 
@@ -370,6 +382,8 @@ class LayoutDetector:
         из английских слов. Латиницу (настоящие GitHub, iPhone) не трогаем — она здесь не бывает."""
         p = self.p
         body = chunk.strip(".,!?:;)»\"'…(«")
+        if chunk[:1] == "." and re.match(f"[{CYR}]", chunk[1:2]):
+            body = "." + body  # «.рудз» — «/help»: точка русской раскладки на клавише «/»
         if not body or not any(ch.isalpha() for ch in body):
             return None
         lat = self.keys.convert(body, False)
@@ -397,6 +411,16 @@ class LayoutDetector:
             w = w.lower()
             return self.ru.zipf(w) == 0 and self.known(w) == 0 and (len(w) <= 2 or self.word_score(w, True)[0] <= p.tech_own_max)
 
+        if body.startswith("."):  # /help, /compact: только команда из английских слов, не путь «/ру»
+            m = re.fullmatch(r"/([a-z][a-z0-9]*(?:[-_][a-z0-9]+)*)", lat)
+            if not m or len(m.group(1)) < 3 or not all(en_ok(x) for x in re.split(r"[-_]", m.group(1))):
+                return None
+            # «рудз» мог выучиться из прошлых таких же ошибок: в своих текстах команда должна быть заметно чаще
+            junk = ru_garbage(low) or self.ru.zipf(low) == 0 and self.known(low) * 10 <= self.known(m.group(1))
+            return "command" if junk else None
+        m = EMAIL_LAT_RE.fullmatch(lat)
+        if m and '"' in body:  # «тфьу"ьфшдюсщь» → name@mail.com: «@» в русской раскладке — это «"»
+            return "email" if m.group(1).lower() in TECH_EXT else None
         for kind, s in TECH_SHAPES:
             if s.match(lat):
                 return kind
@@ -499,6 +523,19 @@ class LayoutDetector:
             toks.append((m.group(0), line_start + m.start()))
         return [self._tok(c, s) for c, s in toks[-(self.p.max_chunks + 4):]]
 
+    def detect_end(self, text: str) -> LayoutFix | None:
+        """Сообщение кончается Enter (T-158): последнее слово решаем так, будто за ним пробел, но пробел не вставляем.
+
+        Только закрытое пробелом исправление, в котором стирается и вставляется этот пробел; текст, уже кончающийся
+        разделителем, решён на нём.
+        """
+        if not text or text[-1].isspace():
+            return None
+        f = self.detect(text + " ")
+        if f is None or not f.closed or not f.original.endswith(" ") or not f.insert.endswith(" "):
+            return None
+        return replace(f, erase=f.erase - 1, insert=f.insert[:-1], original=f.original[:-1])
+
     def detect(self, text: str) -> LayoutFix | None:
         """Исправление для текста перед курсором или None.
 
@@ -524,8 +561,8 @@ class LayoutDetector:
         typed = set(fix.original.split())
         for w in fix.insert.split():
             core = w.strip(".,;:?!\"'()").lower()
-            if w in typed or not core or not any(ch in self.keys.lat_chars for ch in core):
-                continue
+            if w in typed or not core or not any(ch in self.keys.lat_chars for ch in core) or EMAIL_LAT_RE.fullmatch(core):
+                continue  # адрес почты по буквам на английское слово и не должен быть похож
             if self.en.zipf(core) <= 0 and self.known(core) > 0 and self._letters_score(core, False) < self.p.ru2en_personal_chars:
                 return True
         return False
@@ -662,8 +699,11 @@ class LayoutDetector:
             return fix
         first, left = toks[k], toks[k - 1] if k > 0 else None
         # в начале строки или сразу за русским словом («ну v,? gjpdjybv» — раскладка сбилась после «ну»)
+        # слово с пунктуацией-буквами («v,?») английским не бывает: сленг после английского слова тоже берём (T-157)
+        non_word = any(not c.isalnum() for c in text[first.start:first.end])
         if not (self._line_start(text, first) or left is not None and left.to_cyr is False
-                and left.status == "right" and left.own_z > 0 and not left.tech):
+                and left.status == "right" and left.own_z > 0 and not left.tech
+                or left is not None and left.status == "right" and not left.tech and non_word):
             return fix
         parts, pos = [], first.start
         for t in toks[k:i]:
@@ -785,9 +825,7 @@ class LayoutDetector:
             return None
         if text[t.start:t.end] != t.core or t.conv_core != self.keys.convert(t.core, t.to_cyr):
             return None  # «(ghbd», «ghbdtn,»: подсказку посреди слова даём только для чистого слова
-        low = t.core.lower()
-        own = self.en if t.to_cyr else self.ru
-        if not (t.to_cyr and set(low) & set(self.keys.lat_extra)) and (own.has_prefix(low) or self.known(low)):
+        if self._starts_own(t):
             return None
         conv = t.conv_core.lower()
         lex = self.ru if t.to_cyr else self.en
@@ -801,7 +839,73 @@ class LayoutDetector:
         word = _match_case(best[0], t.conv_core) if whole else t.conv_core
         fix = LayoutFix(erase=len(t.core), insert=word, original=t.core, to_cyr=t.to_cyr, words=1,
                         margin=best[1], auto=False, closed=False, complete=whole)
-        return fix
+        return self._with_chain_before(text, toks, fix)
+
+    def _starts_own(self, t: _Tok) -> bool:
+        """Набранное — начало слова своего языка."""
+        low = t.core.lower()
+        own = self.en if t.to_cyr else self.ru
+        return not (t.to_cyr and set(low) & set(self.keys.lat_extra)) and (own.has_prefix(low) or self.known(low) > 0)
+
+    def _open_chars(self, text: str, t: _Tok) -> float | None:
+        """Недописанное слово, которого нет в словаре, но по буквам всё ясно («negkz» → «тупля»). → перевес или None."""
+        p = self.p
+        if (not p.inword_chars_letters or not t.to_cyr or t.never or t.tech or t.end != len(text)
+                or t.letters < p.inword_chars_letters or text[t.start:t.end] != t.core
+                or t.conv_core != self.keys.convert(t.core, True) or self._starts_own(t)):
+            return None
+        own, conv = self._letters_score(t.core.lower(), False), self._letters_score(t.conv_core.lower(), True)
+        return conv - own if own <= p.inword_chars_own_max and conv >= p.inword_chars_conv_min else None
+
+    def _inword_sure(self, t: _Tok, best_z: float) -> bool:
+        """Недописанное слово однозначно набрано не в той раскладке."""
+        p = self.p
+        return (t.letters >= p.inword_letters and best_z >= p.inword_z
+                and self._letters_score(t.core.lower(), not t.to_cyr) <= p.inword_own_max)
+
+    def detect_inword(self, text: str) -> LayoutFix | None:
+        """Исправление посреди слова для автозамены: переводит ровно набранное, без дописывания. Не уверен — None."""
+        toks = self._chunks(text) if text and not text[-1].isspace() else []
+        if not toks:
+            return None
+        t = toks[-1]
+        fix = self._open(text, toks)
+        margin = fix.margin if fix is not None and self._inword_sure(t, fix.margin) else self._open_chars(text, t)
+        if margin is None:
+            return None
+        if any(w.startswith(t.core.lower()) for w in self.never):
+            return None  # начало слова из исключений: подождём целого
+        one = LayoutFix(erase=len(t.core), insert=t.conv_core, original=t.core, to_cyr=t.to_cyr, words=1,
+                        margin=margin, auto=True, closed=False)
+        # слова слева — те же правила, что у законченной цепочки: там они смотрят на closed
+        one = replace(self._with_chain_before(text, toks, one), auto=True, closed=True)
+        return replace(self._with_short_before(text, toks, self._with_slang_before(text, toks, one)), closed=False)
+
+    def _with_chain_before(self, text: str, toks: list[_Tok], fix: LayoutFix) -> LayoutFix:
+        """«ghbdtn ltkf»: слова слева в той же ошибочной раскладке исправляем вместе с недописанным («привет дела»), иначе
+        слева остаётся абракадабра (T-154). Слева нужно хотя бы одно слово со статусом «wrong»; если его нет, короткие
+        слова («yt cgtib» → «не спеши») берём, когда недописанное само однозначно и перевод каждого — частое слово."""
+        chain = self._chain(toks[:-1])
+        while chain and self._label_letter(text, chain[0]):
+            chain.pop(0)
+        if not chain or chain[0].to_cyr != fix.to_cyr:
+            return fix
+        if not any(t.status == "wrong" for t in chain) and not (
+                self._inword_sure(toks[-1], fix.margin) and all(t.conv_z >= self.p.prior_conv_z for t in chain)):
+            return fix
+        if any(t.never for t in chain) or text[chain[-1].end:toks[-1].start].strip():
+            return fix
+        start = chain[0].start
+        parts, pos = [], start
+        for t in chain:
+            parts.append(text[pos:t.start])
+            parts.append(t.conv)
+            pos = t.end
+        parts.append(text[pos:toks[-1].start])
+        parts.append(fix.insert)
+        orig = text[start:]
+        return LayoutFix(erase=len(orig), insert="".join(parts), original=orig, to_cyr=fix.to_cyr,
+                         words=len(chain) + 1, margin=fix.margin, auto=False, closed=False, complete=fix.complete)
 
     def _fix(self, text: str, chain: list[_Tok], total: float, auto: bool, closed: bool) -> LayoutFix:
         if self.p.lookback > 0 and closed:

@@ -12,9 +12,10 @@ USER_MODEL = DATA_DIR / "user_model.json"
 CONFIG_FILE = DATA_DIR / "config.json"
 STATS_FILE = DATA_DIR / "stats.json"
 USAGE_FILE = DATA_DIR / "usage.jsonl"  # журнал подсказок без текста
+DEV_DIR = DATA_DIR / "dev"  # режим разработчика: журнал автоисправления с текстом слов (typo_dev_log)
 LAYOUT_STATE_FILE = DATA_DIR / "layout_state.json"  # сколько раз отменяли исправление раскладки для слова
 PREDICTOR_KEYS = ("min_conf_word", "min_conf_next", "min_support", "short_penalty", "max_extra_words", "min_conf_extra",
-                  "levels_off", "tri_min_conf")
+                  "levels_off", "tri_min_conf", "ev_prior")
 
 
 TEXTS_DIR = DATA_DIR / "texts"          # сюда можно просто положить свои .txt и .md
@@ -78,6 +79,8 @@ DEFAULT_AUTO_OFF = [
     "openconsole.exe",
 ]
 LAYOUT_MODES = ("off", "suggest", "auto")
+TYPO_MODES = ("off", "auto")
+TYPO_INDEX_FILE = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".halfword" / "typo_index.bin"
 LAYOUT_HOTKEYS = ("pause", "scroll_lock", "double_shift", "none")
 
 
@@ -97,6 +100,7 @@ class Config:
     # T-146: слабая своя модель (мало набрано) — шумные уровни выключить: uni (по одному слову), fix (опечатка), lex (словарь)
     levels_off: list[str] = field(default_factory=list)
     tri_min_conf: float = 0.0       # T-146: подсказка своей модели по двум словам (tri) — не ниже этой уверенности
+    ev_prior: float = 20.0          # T-121, D-072: уверенность дописывания × m/(m+20), m — сколько раз встречались слова с этим началом
     # Telegram в базовой модели (подбор — halfword.evaluate_tg): свежие сообщения весомее старых
     tg_half_life_years: float = 2.0  # вес вдвое меньше на каждые 2 года назад (0 — без затухания)
     tg_weight: float = 4.0           # множитель к весу сообщения против строки заметок
@@ -142,9 +146,14 @@ class Config:
     pub_min_support: int = 2
     # «ghbdtn» → «привет»: off — не трогать, suggest — плашка ⇄ и Tab, auto — исправлять самому на разделителе
     layout_mode: str = "suggest"
+    layout_inword: bool = True              # в режиме auto исправлять и посреди слова, с 4-й буквы, не дожидаясь пробела
     layout_hotkey: str = "pause"            # ручной перевод слова или выделения: pause | scroll_lock | double_shift | none
     layout_never: list[str] = field(default_factory=list)   # слова, которые не считать набранными не в той раскладке
     layout_auto_off: list[str] = field(default_factory=lambda: list(DEFAULT_AUTO_OFF))  # программы без автозамены
+    # опечатка в законченном слове («напсиал » → «написал »): off — не трогать, auto — исправлять на разделителе
+    typo_mode: str = "off"
+    typo_never: list[str] = field(default_factory=list)     # слова, которые не исправлять (вторая отмена автозамены)
+    typo_dev_log: bool = False      # режим разработчика: каждое закрытое слово и решение исправителя с текстом в DEV_DIR
     snippets: dict[str, str] = field(default_factory=dict)  # свои сокращения: «спс» → «спасибо»
     banned_words: list[str] = field(default_factory=list)   # не подсказывать эти слова
     # обучение
@@ -178,6 +187,9 @@ class Config:
         cfg.layout_never = [x.lower() for x in cfg.layout_never]
         if cfg.layout_mode not in LAYOUT_MODES:
             cfg.layout_mode = "suggest"
+        cfg.typo_never = [x.lower() for x in cfg.typo_never]
+        if cfg.typo_mode not in TYPO_MODES:
+            cfg.typo_mode = "off"
         if cfg.layout_hotkey not in LAYOUT_HOTKEYS:
             cfg.layout_hotkey = "pause"
         cfg._seen = asdict(cfg)

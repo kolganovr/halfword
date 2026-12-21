@@ -1,6 +1,8 @@
-"""Храповик стенда на выдуманном корпусе: экономия и доля верных не хуже базы tests/fixtures/bench_baseline.json.
+"""Храповик стенда на открытом корпусе (предложения Tatoeba, T-138): экономия и доля верных не хуже базы
+tests/fixtures/bench_baseline.json.
 
-База снимается так: python -X utf8 -m halfword.bench --synthetic --save-baseline
+База снимается так: python -X utf8 -m halfword.bench --synthetic --save-baseline --resplit
+Корпус собирает tools/make_bench_corpus.py из выгрузки Tatoeba.
 """
 import json
 import re
@@ -29,6 +31,7 @@ class BenchRatchetTest(unittest.TestCase):
             b = self.base["corpora"][name]
             self.assertGreaterEqual(m["saved"], b["saved"] - bench.TOL_SAVED, f"{name}: экономия нажатий")
             self.assertGreaterEqual(m["prec"], b["prec"] - bench.TOL_PREC, f"{name}: доля верных")
+            self.assertGreaterEqual(m["saved_net"], b["saved_net"] - bench.TOL_NET, f"{name}: чистая экономия")
 
     def test_breakdown_adds_up(self):
         for m in self.res["corpora"].values():
@@ -50,6 +53,30 @@ class BenchRatchetTest(unittest.TestCase):
             self.assertEqual(m["typo_words"], m["typo_avoided"] + m["fixed_ok"] + m["fixed_bad"] + m["typo_manual"], name)
             self.assertEqual(m["false_fix"], 0)  # автозамены у предиктора нет
             self.assertLess(m["saved"], self.res["corpora"][name]["saved"], name)  # опечатки стоят нажатий
+
+
+class OpenCorpusTest(unittest.TestCase):
+    def test_ratchet_runs_on_open_corpus(self):
+        train, tests, meta = bench.load_corpora(bench._load_cfg(synthetic=True), None, synthetic=True)
+        self.assertEqual(meta["telegram"]["train"] + meta["telegram"]["test"], len(bench.open_messages("chat")))
+        work = bench.open_messages("work")
+        self.assertEqual(meta["claude"]["train"] + meta["claude"]["test"], len(work))
+        self.assertIn(work[-1][1], tests["claude"])         # граница по времени: последняя фраза в проверке
+        self.assertNotIn(work[-1][1], "\n".join(t for t, _w in train))
+
+    def test_two_disjoint_styles_of_real_sentences(self):
+        chat, work = bench.open_messages("chat"), bench.open_messages("work")
+        self.assertGreaterEqual(min(len(chat), len(work)), 2990)  # из 3000 убраны строки с латиницей в русских словах (T-159)
+        self.assertFalse({t for _w, t in chat} & {t for _w, t in work})
+        self.assertEqual(bench.open_messages("chat", 50), chat[:50])
+        self.assertTrue(all(a[0] < b[0] for a, b in zip(chat, chat[1:])))  # время растёт: граница выборки по времени
+
+    def test_every_message_keeps_sentence_ids(self):
+        import gzip
+        with gzip.open(bench.OPEN_CORPUS, "rt", encoding="utf-8") as f:
+            rows = [line.rstrip("\n").split("\t") for line in f]
+        self.assertTrue(all(len(r) == 3 and r[0] in ("chat", "work") and re.fullmatch(r"\d+(,\d+)?", r[1])
+                            for r in rows))  # по id автор предложения находится на tatoeba.org (CC BY 2.0 FR)
 
 
 class BenchUnitsTest(unittest.TestCase):

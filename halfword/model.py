@@ -17,17 +17,23 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from itertools import accumulate
+from datetime import date
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from . import morph, typo
 from . import rerank as RR
 from .layout import LayoutDetector, LayoutFix
 
 WORD_CH = r"0-9A-Za-zÀ-ÿА-Яа-яЁё"
-WORD_RE = re.compile(rf"[{WORD_CH}]+(?:[-'’][{WORD_CH}]+)*")
-TRAILING_WORD_RE = re.compile(rf"[{WORD_CH}]+(?:[-'’][{WORD_CH}]*)*$")
+# адрес почты — одно слово: иначе «name@mail.com» учился как «name», «mail» и после имени подсказывался домен
+_LOCAL = rf"[{WORD_CH}_+-]+(?:\.[{WORD_CH}_+-]+)*@"
+EMAIL_RE = re.compile(rf"{_LOCAL}[{WORD_CH}-]+(?:\.[{WORD_CH}-]+)+")
+_EMAIL_OPEN_RE = re.compile(rf"{_LOCAL}[{WORD_CH}.-]*$")  # недописанный адрес перед курсором
+WORD_RE = re.compile(rf"{EMAIL_RE.pattern}|[{WORD_CH}]+(?:[-'’][{WORD_CH}]+)*")
+TRAILING_WORD_RE = re.compile(rf"{_EMAIL_OPEN_RE.pattern}|[{WORD_CH}]+(?:[-'’][{WORD_CH}]*)*$")
 SENT_SPLIT_RE = re.compile(r"[.!?…\n;:]+")
+_DOT = "\x00"  # точка внутри адреса на время деления на предложения
 BOS = "<s>"
 NUM = "<num>"
 
@@ -54,8 +60,22 @@ def norm(tok: str) -> str:
     return NUM if tok.isdigit() else tok.lower()
 
 
+def _split_sents(text: str) -> list[str]:
+    """Деление на предложения, не разрывая адрес почты по точкам (и недописанный в конце)."""
+    if "@" not in text:
+        return SENT_SPLIT_RE.split(text)
+    hide = lambda m: m.group(0).replace(".", _DOT)
+    text = _EMAIL_OPEN_RE.sub(hide, EMAIL_RE.sub(hide, text))
+    return [s.replace(_DOT, ".") for s in SENT_SPLIT_RE.split(text)]
+
+
+def is_open_email(w: str) -> bool:
+    """Недописанный адрес («name@», «name@mail»): словом не учить."""
+    return "@" in w and not EMAIL_RE.fullmatch(w)
+
+
 def sentences(text: str) -> Iterable[list[str]]:
-    for sent in SENT_SPLIT_RE.split(text):
+    for sent in _split_sents(text):
         toks = [t for t in WORD_RE.findall(sent) if len(t) <= MAX_WORD_LEN]
         if toks:
             yield toks
@@ -205,6 +225,10 @@ class BaseModel:
         return heapq.nlargest(k, self.vocab[lo:hi], key=self.uni.__getitem__)
 
 
+TRIAL_WEIGHT = 0.1   # вес набора слова на испытательном сроке (T-167)
+TRIAL_DAYS = 3       # столько разных дней набора — и слово своё
+
+
 class UserModel:
     """Счётчики набранного руками. Хранятся только счёты, не сырой текст."""
 
@@ -217,14 +241,52 @@ class UserModel:
         self.dirty = False
         self.version = 0  # растёт при каждой правке счётов: по нему предсказатель сбрасывает кэши
         self.changes: list[tuple[int, str | None, int]] = []  # (версия, слово, ±1); None — правка целиком
+        # испытательный срок (T-167): новое слово, похожее на опечатку, учится с весом TRIAL_WEIGHT, пока его не
+        # наберут в TRIAL_DAYS разных дней или не отменят его автоисправление; слово -> дни (порядковые номера дат)
+        self.trial: dict[str, list[int]] = {}
+        self.suspect: Callable[[str], bool] | None = None  # слово похоже на опечатку (ставит приложение)
+        self.today: Callable[[], int] = lambda: date.today().toordinal()
+
+    def _weight(self, w: str) -> float:
+        """Вес нового набора слова: полный или пробный (и учёт дня испытательного срока)."""
+        if self.suspect is None:
+            return 1.0
+        if w not in self.trial:
+            if self.uni.get(w, 0) >= 1 or not self.suspect(w):
+                return 1.0
+            self.trial[w] = []
+        days = self.trial[w]
+        d = self.today()
+        if d not in days:
+            days.append(d)
+        if len(days) >= TRIAL_DAYS:
+            self.confirm(w)
+            return 1.0
+        return TRIAL_WEIGHT
+
+    def confirm(self, word: str):
+        """Слово с испытательного срока — настоящее: накопленные пробные счёты переводятся в полные."""
+        w = norm(word)
+        if self.trial.pop(w, None) is None:
+            return
+        k = 1 / TRIAL_WEIGHT
+        if w in self.uni:
+            self.uni[w] = round(self.uni[w] * k, 3)
+        for table in (self.bi, self.tri):
+            for c in table.values():
+                if w in c:
+                    c[w] = round(c[w] * k, 3)
+        self.dirty = True
+        self._changed(w, 1)
 
     def learn(self, c2: str, c1: str, word: str):
         if len(word) > MAX_WORD_LEN:
             return
         w = norm(word)
-        self.uni[w] += 1
-        self.bi[c1][w] += 1
-        self.tri[c2 + " " + c1][w] += 1
+        inc = self._weight(w)
+        self.uni[w] += inc
+        self.bi[c1][w] += inc
+        self.tri[c2 + " " + c1][w] += inc
         if word.isdigit():
             pass
         elif word == w:
@@ -237,11 +299,12 @@ class UserModel:
     def unlearn(self, c2: str, c1: str, word: str):
         """Откатить одно learn: слово стёрли или переписали сразу после пробела."""
         w = norm(word)
+        dec = TRIAL_WEIGHT if w in self.trial else 1
         for table, key in ((self.uni, None), (self.bi, c1), (self.tri, c2 + " " + c1)):
             c = table if key is None else table.get(key)
             if c is None or w not in c:
                 continue
-            c[w] -= 1
+            c[w] = round(c[w] - dec, 3)
             if c[w] <= 0:
                 del c[w]
             if key is not None and not c:
@@ -298,7 +361,7 @@ class UserModel:
         path.parent.mkdir(parents=True, exist_ok=True)
         data = {"uni": self.uni, "bi": {k: dict(v) for k, v in self.bi.items()},
                 "tri": {k: dict(v) for k, v in self.tri.items()}, "case": self.case,
-                "decayed_at": self.decayed_at}
+                "decayed_at": self.decayed_at, "trial": self.trial}
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         tmp.replace(path)
@@ -316,6 +379,7 @@ class UserModel:
                 m.tri[k] = Counter(v)
             m.case = d.get("case", {})
             m.decayed_at = d.get("decayed_at", 0.0)
+            m.trial = {w: list(v) for w, v in d.get("trial", {}).items()}
         return m
 
 
@@ -325,7 +389,7 @@ def parse_context(text: str) -> tuple[str, str, str, bool, bool]:
     prefix — недописанное слово перед курсором (может быть пустым).
     """
     tail = text[-300:]
-    parts = SENT_SPLIT_RE.split(tail)
+    parts = _split_sents(tail)
     sent = parts[-1]
     m = TRAILING_WORD_RE.search(sent)
     prefix = m.group(0) if m else ""
@@ -359,6 +423,8 @@ class Predictor:
         self.short_penalty = 0.02     # +к порогу за каждый символ префикса короче 4
         self.levels_off = ()          # T-146: уровни своей модели, которые не показывать (uni, fix, lex)
         self.tri_min_conf = 0.0       # T-146: порог для уровня tri своей модели
+        self._last_m1 = 0.0
+        self.ev_prior = 20.0          # T-121, D-072: уверенность tri/uni × m/(m+ev_prior), m — масса слов под префиксом; 0 — выкл
         self.typo_penalty = 1.0       # дополнение при одной ошибке в префиксе: множитель вероятности; 0 — выключено
         self.typo_min_prefix = 3      # исправлять префикс не короче стольких букв
         self.typo_min_conf = 0.6      # порог показа исправления (выше обычного)
@@ -386,6 +452,7 @@ class Predictor:
         self.lex_weight = 1.0         # множитель уверенности словаря
         self.lex_min_prefix = 3       # дописывать начало не короче стольких букв
         self.lex_min_conf = 0.5       # порог показа (после множителя)
+        self.lex_max_conf = 0.9       # T-121, D-072: доля выше — под началом одно слово словаря, чаще пишут не слово (код, имя); 1.0 — выкл
         self.lex_unknown_only = False  # только если ни одно слово своей модели не начинается так
         self.lex_before_pub = False   # спрашивать словарь раньше общей модели
         self.lex_stem = True          # нет явного лидера — дописать общую основу частых слов (библ → библиотек)
@@ -591,6 +658,7 @@ class Predictor:
                     break
                 need *= 2
         btop = set(btop)
+        self._last_m1 = m1  # T-121: масса под префиксом — для поправки уверенности в _complete
         l2, l3 = self._lambdas(m2, len(g2), m3, len(g3))
         dw = self.doc_weight
         items = []
@@ -695,7 +763,8 @@ class Predictor:
         if self.base.uni.get(w, 0) < 5 or (w != conv.lower() and pr < self.min_conf_word):
             return None
         word = match_case(self.surface(w), conv, sent_start)
-        return Suggestion(insert=word, word=word, confidence=pr, level="layout", whole_word=True,
+        # как у детектора (D-067): набранное целиком слово переводим ровно, без пробела; обрывок дописан — с пробелом
+        return Suggestion(insert=word, word=word, confidence=pr, level="layout", whole_word=w != conv.lower(),
                           replace=len(raw))
 
     def bigram_prob(self, a: str, b: str) -> float:
@@ -827,6 +896,8 @@ class Predictor:
             return None
         w, share = got[0]
         conf = share * self.lex_weight
+        if share > self.lex_max_conf:
+            return None
         if conf >= self.lex_min_conf:
             if len(w) - len(low) < max(1, self.min_insert):
                 return None
@@ -900,6 +971,9 @@ class Predictor:
             if (pr < self.min_conf_next or sup[w] < self.min_support or sup3[w] < self.next_min_tri
                     or w == NUM):
                 return None
+        if prefix and self.ev_prior > 0:
+            # T-121: под префиксом мало известных слов — вероятно, пишут незнакомое (при 0.9+ было 10% верных)
+            pr *= self._last_m1 / (self._last_m1 + self.ev_prior)
         if prefix:
             # короткий префикс — нужна большая уверенность
             need = self.min_conf_word + max(0, 4 - len(prefix)) * self.short_penalty
@@ -930,13 +1004,17 @@ class Predictor:
         if len(stem) - len(low) < max(2, self.min_insert):
             return None
         stem = match_case(stem, prefix, sent_start)
+        if self.ev_prior > 0:
+            # T-121: редкое слово, не прошедшее порог целиком, показывается началом (без пробела: подойдёт и другая
+            # форма), но уверенность честная — с той же поправкой на массу под префиксом
+            cover *= self._last_m1 / (self._last_m1 + self.ev_prior)
         return Suggestion(insert=stem[len(prefix):], word=stem, confidence=cover,
                           level="stem", whole_word=False)
 
     def learn_from(self, text_before_sep: str) -> tuple[str, str, str] | None:
         """Вызывать, когда слово закончено (набран разделитель). → (c2, c1, слово) выученного — для unlearn."""
         c2, c1, prefix, _, _ = parse_context(text_before_sep.rstrip())
-        if prefix and not prefix.isdigit():
+        if prefix and not prefix.isdigit() and not is_open_email(prefix):
             if self.layout is not None and self.layout.is_wrong_layout(prefix):
                 return None  # «ghbdtn» вместо «привет» — не слово, учить нечего
             self.rr_hist.add(prefix.lower())

@@ -11,6 +11,7 @@ class ModelTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.p = Predictor(BaseModel.train(CORPUS), UserModel())
+        cls.p.ev_prior = 0.0  # игрушечный корпус: под префиксом единицы слов, поправка T-121 (ev_prior) погасила бы проверяемое
 
     def test_parse_context(self):
         self.assertEqual(parse_context("Привет, как де"), ("привет", "как", "де", False, False))
@@ -32,6 +33,33 @@ class ModelTest(unittest.TestCase):
     def test_stem(self):
         s = self.p.suggest("докум")
         self.assertEqual((s.insert, s.whole_word), ("ент", False))
+
+    def test_email_is_one_word(self):
+        # T-180: адрес учится и подсказывается целиком, после имени не подсказывается домен
+        self.assertEqual(parse_context("пиши на ivan.test77@mail.com")[2], "ivan.test77@mail.com")
+        self.assertEqual(parse_context("пиши на ivan.test77@mail.c")[2], "ivan.test77@mail.c")
+        self.assertEqual(parse_context("пиши на ivan.test77@")[2], "ivan.test77@")
+        self.assertEqual(parse_context("готово. Нов")[:3], ("<s>", "<s>", "Нов"))
+        p = Predictor(BaseModel.train(["Моя почта ivan.test77@mail.com, пиши. Почта ivan.test77@mail.com есть."] * 5),
+                      UserModel())
+        p.ev_prior = 0.0
+        self.assertIn("ivan.test77@mail.com", p.base.uni)
+        self.assertNotIn("mail", p.base.uni)
+        for typed in ("почта iva", "почта ivan.test77@", "почта ivan.test77@ma"):
+            s = p.suggest(typed)
+            self.assertIsNotNone(s, typed)
+            self.assertEqual(s.word.lower(), "ivan.test77@mail.com", typed)
+        s = p.suggest("почта ivan.test77 ")  # после имени без @ домен не подсказываем
+        self.assertFalse(s is not None and s.word.lower() in ("mail", "com"), s)
+
+    def test_email_learned_from_typing_whole(self):
+        u = UserModel()
+        p = Predictor(BaseModel.train(CORPUS), u)
+        for part in ("пиши на box", "пиши на box@post", "пиши на box@post.org"):
+            p.learn_from(part)
+        self.assertIn("box@post.org", u.uni)
+        self.assertNotIn("box@post", u.uni)
+        self.assertNotIn("post", u.uni)
 
     def test_case_follows_prefix(self):
         s = self.p.suggest("ПРИВ")

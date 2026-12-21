@@ -560,6 +560,9 @@ class Hook:
                 return True
             self._emit("reset", "ctrl-bs") if (ctrl or alt) else self._emit("bs")
         elif vk == VK_RETURN:
+            if (sh.layout_gate and sh.enabled and kb.dwExtraInfo != REPLAY and not (ctrl or alt or win)
+                    and not self._main_stalled() and self._gate_enter(kb, shift)):
+                return True
             self._emit("enter")
         elif vk in NAV or vk == VK_TAB or win:
             self._emit("reset", "nav")
@@ -582,6 +585,23 @@ class Hook:
             elif ctrl and alt:
                 self._emit("reset", "shortcut")
         return False
+
+    def _gate_enter(self, kb: KBDLLHOOKSTRUCT, shift: bool) -> bool:
+        """T-158: Enter при автозамене придержать, пока главный поток решает про последнее слово (enter_fix).
+
+        Сам Enter ложится первым в придержанное и повторится в конце (помеченный REPLAY, он уйдёт как обычный
+        «enter»). Идёт другая вставка — Enter не трогаем. → True, если Enter проглочен."""
+        sh = self.shared
+        with self._held_lock:
+            if sh.inserting:
+                return False
+            sh.inserting = sh.gated = True
+            sh.gate_seq, sh.gate_expired = self.seq + 1, False
+            self._held.append(("key", VK_RETURN, kb.scanCode, bool(kb.flags & 1), shift))
+            self._watch_gate(sh.gate_seq)
+        self._swallow_up.add(VK_RETURN)
+        self._emit("enter_fix")
+        return True
 
     def _shift_up(self):
         """Отпустили Shift: два чистых тапа подряд за DOUBLE_SHIFT_S — ручной перевод раскладки (double_shift)."""
@@ -612,6 +632,18 @@ class Hook:
                 return False
             self._held.append(item)
         self._swallow_up.add(vk)
+        return True
+
+    def hold_input(self, seq: int) -> bool:
+        """Главный поток решает посреди слова (событие seq): следующие нажатия придержать до release_held.
+        Клавишами, а не буквами: после исправления они уйдут уже в новой раскладке. False — уже идёт другая вставка."""
+        sh = self.shared
+        with self._held_lock:
+            if sh.inserting:
+                return False
+            sh.inserting = sh.gated = True
+            sh.gate_seq, sh.gate_expired = seq, False
+        self._watch_gate(seq)
         return True
 
     def release_held(self, force: bool = False):

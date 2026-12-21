@@ -47,9 +47,9 @@ class LevelsOffTest(unittest.TestCase):
 
     def test_lex_off(self):
         lexs = typo.default_lexicons()
-        on = self.make(lexicons=lexs).suggest("Скоро пожалуйс")
+        on = self.make(lexicons=lexs, lex_max_conf=1.0).suggest("Скоро пожалуйс")  # одно слово словаря под началом: T-121 молчит
         self.assertEqual(getattr(on, "level", None), "lex")
-        off = self.make(lexicons=lexs, levels_off=["lex"]).suggest("Скоро пожалуйс")
+        off = self.make(lexicons=lexs, levels_off=["lex"], lex_max_conf=1.0).suggest("Скоро пожалуйс")
         self.assertNotEqual(getattr(off, "level", None), "lex")
 
     def test_pub_untouched(self):

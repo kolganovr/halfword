@@ -119,3 +119,11 @@ def rerank(dist: list, c1: str, bonus: float, scope: str = "lemma") -> list:
     for slot, i in zip(idx, scored):
         out[slot] = dist[i]
     return out
+
+
+@lru_cache(maxsize=200_000)
+def is_word(word: str) -> bool:
+    """Слово есть в словаре pymorphy3 (без догадок по похожим словам); False без pymorphy3."""
+    if not available():
+        return False
+    return _ma().word_is_known(word)

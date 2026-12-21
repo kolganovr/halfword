@@ -23,13 +23,19 @@ CORPUS = ["Привет, как дела? Привет, как дела у те�
           "Документ готов. Документы на визу. Документов много. Документа нет."] * 3
 
 
+def _toy_predictor():
+    p = Predictor(BaseModel.train(CORPUS), UserModel())
+    p.ev_prior = 0.0  # игрушечный корпус: под префиксом единицы слов, поправка T-121 (ev_prior) погасила бы проверяемое
+    return p
+
+
 def make_app(d: Path):
     cfg = C.Config()
     cfg.panel_port = 0
     cfg.snippets = {}
     cfg.banned_words = []
     me = SimpleNamespace(
-        cfg=cfg, predictor=Predictor(BaseModel.train(CORPUS), UserModel()),
+        cfg=cfg, predictor=_toy_predictor(),
         stats=Stats(d / "stats.json"), usage=Usage(d / "usage.jsonl"),
         shared=SimpleNamespace(enabled=True, accept_right=False),
         llm=SimpleNamespace(ready=False, configured={}), cmds=queue.Queue(),
@@ -505,15 +511,15 @@ class LayoutPanelTest(PanelBase):
         # запятая в латинице — буква: слово записывается так, как его узнаёт детектор
         self.req("POST", "/api/layout/never", {"add": "nt,z"})
         self.req("POST", "/api/layout/never", {"add": "GHBDTN"})  # повтор без дублей
-        self.assertEqual(self.app.cfg.layout_never, ["ghbdtn", det.never_key("nt,z")])
+        self.assertEqual(self.app.cfg.layout_never, ["ghbdtn", "nt,z"])
         self.assertEqual(det.never, set(self.app.cfg.layout_never))
         self.assertEqual(self.req("GET", "/api/dict")[1]["layout_never"], sorted(self.app.cfg.layout_never))
         det._cache["x"] = object()
         js = self.req("POST", "/api/layout/never", {"remove": "Ghbdtn"})[1]
-        self.assertEqual(js["layout_never"], [det.never_key("nt,z")])
+        self.assertEqual(js["layout_never"], ["nt,z"])
         self.assertNotIn("ghbdtn", det.never)
         self.assertEqual(det._cache, {})
-        self.assertEqual(self.saved()["layout_never"], [det.never_key("nt,z")])
+        self.assertEqual(self.saved()["layout_never"], ["nt,z"])
         self.req("POST", "/api/layout/never", {"remove": "nt,z"})
         self.assertEqual((self.app.cfg.layout_never, det.never), ([], set()))
 
@@ -633,6 +639,59 @@ class LayoutPanelTest(PanelBase):
             js = self.req("GET", "/api/usage?days=7")[1]
         self.assertEqual((js["total"], js["layout"]["n"], js["layout"]["auto"]), (0, 1, 1))
         self.assertEqual(js["layout"]["switch_fail_apps"], {"a.exe": 1})
+
+    def test_typo_endpoint_periods_without_words(self):
+        now = time.time()
+        rows = [dict(t=now, app="a.exe", src="autofix", out="accepted", len="5+"),
+                dict(t=now, app="a.exe", src="autofix", out="undone", len="5+"),
+                dict(t=now, app="b.exe", src="autofix", out="accepted", len="3-4"),
+                dict(t=now - 3 * 86400, app="a.exe", src="autofix", out="accepted", len="1-2"),
+                dict(t=now - 3 * 86400, app="a.exe", src="autofix", out="never", len="1-2"),
+                dict(t=now - 20 * 86400, app="b.exe", src="autofix", out="accepted", len="5+"),
+                dict(t=now - 40 * 86400, app="b.exe", src="autofix", out="accepted", len="5+"),
+                dict(t=now, app="a.exe", src="ngram", pos="word", out="typed", match=0, acc=0)]
+        with mock.patch.object(usage, "load", lambda p, d=None: rows):
+            st, js, *_ = self.req("GET", "/api/typo")
+            u = self.req("GET", "/api/usage?days=7")[1]
+        self.assertEqual(st, 200)
+        per = js["periods"]
+        self.assertEqual((per["today"]["fixed"], per["today"]["undone"], per["today"]["kept"]), (2, 1, 1))
+        self.assertAlmostEqual(per["today"]["undo_share"], 0.5)
+        self.assertEqual((per["d7"]["fixed"], per["d7"]["never"]), (3, 1))
+        self.assertEqual(per["d30"]["fixed"], 4)  # 40 дней назад в 30 не входит
+        self.assertEqual(per["d30"]["by_len"]["5+"], {"fixed": 2, "undone": 1})
+        self.assertEqual(per["d30"]["apps"][0], {"app": "a.exe", "fixed": 2, "undone": 1})
+        self.assertEqual(len(js["daily"]), 30)
+        self.assertEqual((js["daily"][-1]["fixed"], js["daily"][-1]["undone"]), (2, 1))
+        self.assertEqual(js["mode"], self.app.cfg.typo_mode)
+        # строки опечаток не подсказки: журнал подсказок их не считает и не падает на них
+        self.assertEqual(u["total"], 1)
+        self.assertEqual(u["typo"]["fixed"], 5)  # load подменён без отсечки по дням: все строки
+        # в ответе только числа, корзины длины и имена программ
+        allowed = {"a.exe", "b.exe", "1-2", "3-4", "5+", "off", "auto"}
+        strs = set()
+
+        def walk(x):
+            if isinstance(x, dict):
+                for k, v in x.items():
+                    walk(v)
+            elif isinstance(x, list):
+                for v in x:
+                    walk(v)
+            elif isinstance(x, str):
+                strs.add(x)
+        walk(js)
+        self.assertTrue({s for s in strs if not s[:4].isdigit()} <= allowed, strs)
+
+    def test_typo_mode_setting(self):
+        spec = panel.SETTINGS_BY_KEY["typo_mode"]
+        self.assertEqual(spec["choices"], list(C.TYPO_MODES))
+        r = self.req("POST", "/api/settings", {"changes": {"typo_mode": "auto"}})[1]
+        self.assertEqual(r["applied"], {"typo_mode": "auto"})
+        self.assertEqual(self.app.cfg.typo_mode, "auto")
+        r = self.req("POST", "/api/settings", {"changes": {"typo_mode": "always"}})[1]
+        self.assertIn("typo_mode", r["errors"])
+        self.assertEqual(self.app.cfg.typo_mode, "auto")
 
 
 class AggregatesTest(unittest.TestCase):
