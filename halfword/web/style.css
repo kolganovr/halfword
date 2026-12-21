@@ -539,3 +539,13 @@ dialog.ask .actions { justify-content: flex-end; margin-top: 24px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition-duration: 0ms !important; scroll-behavior: auto !important; }
 }
+
+/* автоисправление опечаток: столбики по дням, отменённая часть снизу темнее */
+.tbars { display: flex; align-items: flex-end; gap: 3px; height: 120px; margin: 22px 0 26px; }
+.tbars .tb { flex: 1; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; position: relative; }
+.tbars .tb i { display: flex; flex-direction: column; justify-content: flex-end; background: color-mix(in srgb, var(--accent) 55%, transparent); border-radius: 3px 3px 0 0; min-height: 2px; overflow: hidden; }
+.tbars .tb b { display: block; background: var(--bad); opacity: .8; }
+.tbars .tb span { position: absolute; top: 100%; left: 50%; transform: translateX(-50%); margin-top: 6px; font: 11px var(--mono); color: var(--muted); white-space: nowrap; }
+.lg-fix, .lg-undo { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin: 0 5px 0 12px; vertical-align: baseline; }
+.lg-fix { background: color-mix(in srgb, var(--accent) 55%, transparent); }
+.lg-undo { background: var(--bad); opacity: .8; }

@@ -285,5 +285,30 @@ class TypoFixOutcomeTest(unittest.TestCase):
         self.assertFalse(any("крот" in str(v) for v in r.values()))
 
 
+class TypoSummaryTest(unittest.TestCase):
+    def test_report_and_summary_with_autofix_rows(self):
+        from halfword import usage
+        rows = [dict(t=0, app="a.exe", src="autofix", out="accepted", len="3-4"),
+                dict(t=0, app="a.exe", src="autofix", out="accepted", len="5+"),
+                dict(t=0, app="a.exe", src="autofix", out="undone", len="5+")]
+        self.assertIn("Опечатки: исправлено 2, отменено 1 (50%)", usage.report(rows))
+        rows.append(dict(t=0, app="a.exe", src="ngram", pos="word", out="accepted", match=5, acc=5))
+        self.assertIn("Опечатки: исправлено 2", usage.report(rows))
+        s = usage.summary(rows)
+        self.assertEqual((s["total"], s["typo"]["fixed"], s["typo"]["undone"]), (1, 2, 1))
+        self.assertEqual(usage.typo_summary([])["undo_share"], 0.0)
+
+    def test_daily_by_calendar_day(self):
+        from datetime import datetime
+        from halfword import usage
+        now = datetime(2026, 3, 10, 15).timestamp()
+        rows = [dict(t=now, src="autofix", out="accepted"), dict(t=now - 86400, src="autofix", out="undone"),
+                dict(t=now - 40 * 86400, src="autofix", out="accepted"), dict(t=now, src="autofix", out="never")]
+        d = usage.typo_daily(rows, 7, now=now)
+        self.assertEqual(len(d), 7)
+        self.assertEqual(d[-1], {"day": "2026-03-10", "fixed": 1, "undone": 0})
+        self.assertEqual(d[-2], {"day": "2026-03-09", "fixed": 0, "undone": 1})
+
+
 if __name__ == "__main__":
     unittest.main()

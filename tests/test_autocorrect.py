@@ -307,6 +307,33 @@ class AppTypoTest(unittest.TestCase):
         self.assertEqual(words[2]["ctx"][-1], "потом")
         self.assertEqual([r["typed"] for r in rows if r["ev"] == "undone"], ["напсиал"])
 
+    def bs_(self, n):
+        for _ in range(n):
+            self.field.text = self.field.text[:-1]
+            self.me._handle("bs")
+
+    def test_dev_log_self_fix_pairs(self):
+        """Режим разработчика: стёртое Backspace и набранное заново слово даёт пару "было" и "стало"."""
+        dev = Path(self.tmp.name) / "dev"
+        with mock.patch.object(C, "DEV_DIR", dev):
+            self.type_("он видел кота ")
+            self.bs_(3)
+            self.type_("ошку ")
+            self.assertFalse(dev.exists())
+            self.me.cfg.typo_dev_log = True
+            self.type_("и кота ")
+            self.bs_(5)
+            self.type_("кошку ")
+            self.type_("пото")
+            self.bs_(1)
+            self.type_("ом ")
+            self.type_("всё ")
+            rows = [json.loads(s) for f in dev.glob("typo-*.jsonl") for s in f.read_text(encoding="utf-8").splitlines()]
+        pairs = [(r["typed"], r["final"], r["closed"]) for r in rows if r["ev"] == "self_fix"]
+        self.assertEqual(pairs, [("кота", "кошку", True), ("пото", "потом", False)])
+        fix = [r for r in rows if r["ev"] == "self_fix"][0]
+        self.assertEqual(fix["ctx"], ["кошку", "и"])
+
     def test_own_word_known_after_trial(self):
         """Своё слово, похожее на опечатку, становится своим после наборов в три разных дня."""
         u = self.me.predictor.user

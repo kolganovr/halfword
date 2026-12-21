@@ -532,7 +532,59 @@ def load(path: Path, days: int | None = None) -> list[dict]:
 
 
 def _split_layout(rows: list[dict]) -> tuple[list[dict], list[dict]]:
-    return [r for r in rows if r.get("src") != "layout"], [r for r in rows if r.get("src") == "layout"]
+    """Подсказки отдельно от исправлений раскладки; строки автоисправления опечаток (src == "autofix") не подсказки."""
+    return ([r for r in rows if r.get("src") not in ("layout", "autofix")],
+            [r for r in rows if r.get("src") == "layout"])
+
+
+TYPO_LENS = ("1-2", "3-4", "5+")
+
+
+def typo_summary(rows: list[dict]) -> dict:
+    """Агрегаты по строкам src == "autofix": исправлено (accepted), отменено Backspace (undone), ушло в исключения
+    (never), по корзинам длины слова и программам (топ 5). Текста слов в журнале нет."""
+    ty = [r for r in rows if r.get("src") == "autofix"]
+    fixed = sum(r.get("out") == "accepted" for r in ty)
+    undone = sum(r.get("out") == "undone" for r in ty)
+    by_len = {}
+    for b in TYPO_LENS + tuple(sorted({r.get("len") for r in ty} - set(TYPO_LENS) - {None})):
+        g = [r for r in ty if r.get("len") == b]
+        if g:
+            by_len[b] = dict(fixed=sum(r["out"] == "accepted" for r in g), undone=sum(r["out"] == "undone" for r in g))
+    apps: dict[str, dict] = {}
+    for r in ty:
+        a = apps.setdefault(r.get("app") or "?", dict(app=r.get("app") or "?", fixed=0, undone=0))
+        if r.get("out") == "accepted":
+            a["fixed"] += 1
+        elif r.get("out") == "undone":
+            a["undone"] += 1
+    return dict(n=len(ty), fixed=fixed, undone=undone, kept=max(0, fixed - undone),
+                undo_share=undone / fixed if fixed else 0.0,
+                never=sum(r.get("out") == "never" for r in ty), by_len=by_len,
+                apps=sorted(apps.values(), key=lambda a: (-a["fixed"], a["app"]))[:5])
+
+
+def typo_daily(rows: list[dict], days: int = 30, now: float | None = None) -> list[dict]:
+    """Исправлено и отменено по календарным дням за days дней, последний день — сегодня."""
+    import time as _t
+    from datetime import date, datetime, timedelta
+    today = datetime.fromtimestamp(now if now is not None else _t.time()).date()
+    out = {(today - timedelta(days=i)).isoformat(): dict(fixed=0, undone=0) for i in range(days - 1, -1, -1)}
+    for r in rows:
+        if r.get("src") != "autofix" or r.get("out") not in ("accepted", "undone"):
+            continue
+        d = date.fromtimestamp(r.get("t", 0)).isoformat()
+        if d in out:
+            out[d]["fixed" if r["out"] == "accepted" else "undone"] += 1
+    return [dict(day=d, **v) for d, v in out.items()]
+
+
+def typo_report(rows: list[dict]) -> str:
+    a = typo_summary(rows)
+    if not a["n"]:
+        return ""
+    return (f"\nОпечатки: исправлено {a['fixed']}, отменено {a['undone']} ({a['undo_share']:.0%}), "
+            f"в исключения {a['never']}")
 
 
 def layout_summary(lay: list[dict]) -> dict:
@@ -570,11 +622,12 @@ def layout_report(lay: list[dict]) -> str:
 
 
 def report(rows: list[dict]) -> str:
+    typo = typo_report(rows)
     rows, lay = _split_layout(rows)
     if not rows and not lay:
-        return "Журнал подсказок пока пуст (data/usage.jsonl)."
+        return typo.lstrip("\n") or "Журнал подсказок пока пуст (data/usage.jsonl)."
     if not rows:
-        return layout_report(lay).lstrip("\n")
+        return (layout_report(lay) + typo).lstrip("\n") if lay else typo.lstrip("\n")
     out = [f"Подсказок в журнале: {len(rows)}"]
     head = (f"{'':16}{'показано':>9}{'принято':>9}{'по сл.':>7}{'сам':>6}{'мимо':>6}{'Esc':>5}"
             f"{'совп. до ухода':>15}{'сэкон.':>8}")
@@ -640,6 +693,8 @@ def report(rows: list[dict]) -> str:
                                                     for s in ("ngram", "llm", "long") if c[s]))
     if lay:
         out.append(layout_report(lay))
+    if typo:
+        out.append(typo)
     return "\n".join(out)
 
 
@@ -671,6 +726,7 @@ def _group(g: list[dict]) -> dict:
 
 def summary(rows: list[dict]) -> dict:
     """Агрегаты журнала: источник × место, программы, «напечатал сам», расхождения, правки после принятия."""
+    typo = typo_summary(rows)
     rows, lay = _split_layout(rows)
     srcs = []
     for src in ("ngram", "llm", "long"):
@@ -708,7 +764,7 @@ def summary(rows: list[dict]) -> dict:
         a["accepted"] += ok
         s["n"] += 1
         s["acc"] += ok
-    return dict(total=len(rows), sources=srcs, layout=layout_summary(lay),
+    return dict(total=len(rows), sources=srcs, layout=layout_summary(lay), typo=typo,
                 hand=dict(n=len(hand), fast=fast, fast_share=fast / len(hand) if hand else 0.0,
                           by_src=dict(Counter(r["src"] for r in hand))),
                 late=dict(n=len(late), avg_chars=round(sum(r["match"] - r["acc"] for r in late) / len(late), 1) if late else 0.0),

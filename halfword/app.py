@@ -41,6 +41,11 @@ from .winhook import (GATE_DELIMS, LANG_ENGLISH, LANG_RUSSIAN, MAGIC, VK_BACK, V
 log = logging.getLogger("halfword")
 DEBUG = os.environ.get("HALFWORD_DEBUG") == "1"  # в лог пишется и текст подсказок — только для отладки
 WORD_END_RE = re.compile(rf"[{WORD_CH}]$")
+_WORD_CH_RE = re.compile(rf"[{WORD_CH}\-'’]")
+
+
+def _word_ch(c: str) -> bool:
+    return bool(_WORD_CH_RE.fullmatch(c))
 SHOW_DELAY_MS = 20     # потом уточняем позицию, когда приложение передвинет каретку
 SAVE_EVERY_S = 120
 BUF_MAX = 2000
@@ -353,6 +358,7 @@ class App:
         self.last_key = 0.0       # для выгрузки LLM по простою
         self.gaps: list[float] = []  # паузы между последними нажатиями, мс — быстрый набор
         self.learned = None       # (абс. конец слова, c2, c1, слово) последнего выученного — откатить, если стёрли
+        self.erase = None         # журнал разработчика: [буфер, смещение, докуда стёрли] до серии Backspace
         self.panel = None
         self.on_ac = True
         self.power_checked = 0.0
@@ -653,6 +659,38 @@ class App:
         self.shared.undo_armed = True
         self._insert(fix.insert, erase=fix.erase)
         log.debug("автоисправление опечатки (%s правки)", fx.edits)
+
+    def _self_fix(self, ch: str):
+        """Журнал разработчика: слово стёрли Backspace и набрали заново. На разделителе после новой версии пишется
+        пара: что было набрано (typed) и что стало (final), closed — стёртое слово уже было закрыто разделителем.
+        was и now — весь стёртый и весь новый кусок, если стирали больше одного слова."""
+        e = getattr(self, "erase", None)
+        if e is None or _word_ch(ch):
+            return
+        self.erase = None
+        snap, off, low = e
+        i = low - off
+        if not 0 <= i <= len(snap):
+            return
+        ws = i
+        while ws > 0 and _word_ch(snap[ws - 1]):
+            ws -= 1
+        we = i
+        while we < len(snap) and _word_ch(snap[we]):
+            we += 1
+        a = off + ws - self.buf_off
+        keep = min(ws, 20)
+        if a < keep or a > len(self.buf) or snap[ws - keep:ws] != self.buf[a - keep:a]:
+            return  # текст перед словом другой: курсор уходил или буфер перечитан
+        j = a
+        while j < len(self.buf) and _word_ch(self.buf[j]):
+            j += 1
+        old, new = snap[ws:we], self.buf[a:j]
+        if not old or not new or old == new:
+            return
+        got = AC.last_word(self.buf[:j])
+        self._dev({"ev": "self_fix", "typed": old, "final": new, "closed": we < len(snap),
+                   "ctx": got[1][-2:] if got else [], "was": snap[ws:][:80], "now": self.buf[a:][:80]})
 
     def _dev_decision(self, word: str, ctx: list[str], start: bool, fx) -> dict:
         """Запись журнала разработчика о закрытом слове: что набрано и почему исправлено или оставлено."""
@@ -1324,12 +1362,17 @@ class App:
             self._layout_auto(ch)
             self._layout_inword(ch)
             self._typo_auto(ch)
+            self._self_fix(ch)
         elif kind == "bs":
             self.inword = None
+            if getattr(self.cfg, "typo_dev_log", False) and getattr(self, "erase", None) is None:
+                self.erase = [self.buf, self.buf_off, self._end()]
             self._miss_bs(self.buf[-1:])
             self.buf = self.buf[:-1]
             self.keyed = self.keyed[:-1]
             self._unlearn_if_erased()
+            if getattr(self, "erase", None) is not None:
+                self.erase[2] = min(self.erase[2], self._end())
             self.usage.bs()
             self.dismissed = False
         elif kind == "enter_fix":
@@ -1344,6 +1387,7 @@ class App:
             self.need_check = True
             self.anchor = None
             self.dismissed = False
+            self.erase = None
             self.keyed = ""  # набранное до Enter в новой строке поля не стоит: с ним пересверка не сходилась (T-176)
             if self.exe in TERMINAL_EXES:
                 self.sync_ok, self.sync_miss = True, 0  # новая строка ввода: сверке новая попытка
@@ -1393,6 +1437,7 @@ class App:
         """Другой текст вместо прежнего: старые ответы LLM, позиция каретки и показанные подсказки к нему не относятся."""
         self.buf_off += len(self.buf) + 1
         self.buf = text[-BUF_MAX:]
+        self.erase = None
         self.anchor = None
         self.hold = None
         self.recent = None     # прежние состояния к новому тексту не относятся
