@@ -602,5 +602,121 @@ class CtxCandsTest(unittest.TestCase):
         self.assertAlmostEqual(ranked_on[0][0] - ranked_on[1][0], c_on.p.ctx_bonus)
 
 
+class _FakeLM:
+    """Простая языковая модель в памяти для тестов: возвращает заданные logp по контексту."""
+
+    def __init__(self, scores: dict[tuple[str, ...], dict[str, float]]):
+        self._scores = scores
+
+    def logp(self, ctx: list[str], words: list[str]) -> list[float]:
+        table = self._scores.get(tuple(ctx), {})
+        return [table.get(w, -20.0) for w in words]
+
+
+class ShortCtxTest(unittest.TestCase):
+    """Исправление коротких слов (1-2 буквы) по контексту под флагом short_ctx."""
+
+    def setUp(self):
+        self.lex = _MemLex({"не": 7.0, "на": 7.0})
+        self.lm = _FakeLM({("он",): {"не": -1.0, "на": -10.0}})
+
+    def test_short_ctx_off_skips_short_word(self):
+        c = AC.Corrector([self.lex], lm=self.lm, params=AC.Params(short_ctx=False))
+        self.assertFalse(c.correctable("нк"))
+        self.assertIsNone(c.correct("нк", ["он"]))
+
+    def test_short_ctx_on_fixes_near_key_with_context(self):
+        c = AC.Corrector([self.lex], lm=self.lm, params=AC.Params(short_ctx=True))
+        self.assertTrue(c.correctable("нк"))
+        fx = c.correct("нк", ["он"])
+        self.assertIsNotNone(fx)
+        self.assertEqual(fx.word, "не")
+        self.assertEqual(fx.edits, 1)
+
+    def test_short_ctx_skips_sentence_start_and_empty_ctx(self):
+        c = AC.Corrector([self.lex], lm=self.lm, params=AC.Params(short_ctx=True))
+        self.assertIsNone(c.correct("нк", []))
+        self.assertIsNone(c.correct("нк", ["он"], start=True))
+
+    def test_short_ctx_ambiguous_when_two_candidates_close(self):
+        lm_tie = _FakeLM({("он",): {"не": -1.0, "на": -1.0}})
+        c = AC.Corrector([self.lex], lm=lm_tie, params=AC.Params(short_ctx=True))
+        fx = c.correct("нк", ["он"])
+        self.assertIsNotNone(fx)
+        self.assertEqual(fx.word, "")
+
+    def test_short_ctx_keeps_known_short_word(self):
+        c = AC.Corrector([self.lex], lm=self.lm, params=AC.Params(short_ctx=True))
+        self.assertIsNone(c.correct("на", ["он"]))
+
+    def test_short_ctx_skips_capitalized_mid_sentence(self):
+        c = AC.Corrector([self.lex], lm=self.lm, params=AC.Params(short_ctx=True))
+        self.assertIsNone(c.correct("Нк", ["он"], start=False))
+
+    def test_short_ctx_fixes_low_zipf_known_short_word(self):
+        lex = _MemLex({"не": 7.0, "на": 7.0, "нк": 2.0})
+        c_on = AC.Corrector([lex], lm=self.lm, params=AC.Params(short_ctx=True))
+        self.assertTrue(c_on.known("нк"))
+        fx = c_on.correct("нк", ["он"])
+        self.assertIsNotNone(fx)
+        self.assertEqual(fx.word, "не")
+
+        c_off = AC.Corrector([lex], lm=self.lm, params=AC.Params(short_ctx=False))
+        self.assertIsNone(c_off.correct("нк", ["он"]))
+
+
+class RealCtxTest(unittest.TestCase):
+    """Исправление настоящего слова, маловероятного в контексте, под флагом real_ctx."""
+
+    def setUp(self):
+        self.lex = _MemLex({"дом": 3.5, "лом": 5.0, "жом": 4.0})
+        self.lm = _FakeLM({("тяжелый",): {"дом": -15.0, "лом": -1.0, "жом": -15.0}})
+
+    def test_real_ctx_off_skips_real_word(self):
+        self.assertFalse(AC.Params().real_ctx)
+        c = AC.Corrector([self.lex], lm=self.lm, params=AC.Params(real_ctx=False))
+        self.assertTrue(c.known("дом"))
+        self.assertIsNone(c.correct("дом", ["тяжелый"]))
+
+    def test_real_ctx_on_fixes_unlikely_real_word(self):
+        c = AC.Corrector([self.lex], lm=self.lm, params=AC.Params(real_ctx=True))
+        fx = c.correct("дом", ["тяжелый"])
+        self.assertIsNotNone(fx)
+        self.assertEqual(fx.word, "лом")
+        self.assertEqual(fx.edits, 1)
+
+    def test_real_ctx_keeps_word_above_floor(self):
+        lm_ok = _FakeLM({("тяжелый",): {"дом": -5.0, "лом": -1.0}})
+        c = AC.Corrector([self.lex], lm=lm_ok, params=AC.Params(real_ctx=True))
+        self.assertIsNone(c.correct("дом", ["тяжелый"]))
+
+    def test_real_ctx_skips_sentence_start_empty_ctx_and_capitalized(self):
+        c = AC.Corrector([self.lex], lm=self.lm, params=AC.Params(real_ctx=True))
+        self.assertIsNone(c.correct("дом", []))
+        self.assertIsNone(c.correct("дом", ["тяжелый"], start=True))
+        self.assertIsNone(c.correct("Дом", ["тяжелый"], start=False))
+
+    def test_real_ctx_keeps_frequent_typed_word(self):
+        lex_freq = _MemLex({"дом": 6.0, "лом": 5.0})
+        c = AC.Corrector([lex_freq], lm=self.lm, params=AC.Params(real_ctx=True))
+        self.assertIsNone(c.correct("дом", ["тяжелый"]))
+
+    def test_real_ctx_ambiguous_when_two_candidates_close(self):
+        lm_tie = _FakeLM({("тяжелый",): {"дом": -15.0, "лом": -1.0, "жом": -1.0}})
+        c = AC.Corrector([self.lex], lm=lm_tie, params=AC.Params(real_ctx=True))
+        fx = c.correct("дом", ["тяжелый"])
+        self.assertIsNotNone(fx)
+        self.assertEqual(fx.word, "")
+
+    def test_real_ctx_skips_user_extra_word(self):
+        c = AC.Corrector(
+            [self.lex],
+            known=lambda w: 4.0 if w == "дом" else 0.0,
+            lm=self.lm,
+            params=AC.Params(real_ctx=True),
+        )
+        self.assertIsNone(c.correct("дом", ["тяжелый"]))
+
+
 if __name__ == "__main__":
     unittest.main()

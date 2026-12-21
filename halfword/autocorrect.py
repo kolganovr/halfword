@@ -85,6 +85,19 @@ class Params:
     ctx_n: int = 200           # сколько вероятных слов брать
     ctx_bonus: float = 2.0     # прибавка к оценке кандидата, который предсказатель считает вероятным
     ctx_len_diff: int = 3      # длина кандидата отличается от набранного не больше
+    short_ctx: bool = True       # короткие слова (1-2 буквы) исправлять по контексту
+    short_min: int = 1           # минимальная длина набранного для этой ветки
+    short_margin: float = 1.0    # перевес лучшего кандидата над "как набрано" (в единицах оценки rank)
+    short_gap: float = 1.0       # перевес над вторым кандидатом
+    short_cand_zipf: float = 5.0   # кандидат для короткого слова не реже (Zipf): только частые служебные слова
+    short_keep_zipf: float = 6.5   # набранное короткое слово такой частоты и выше не трогаем (самые частые слова)
+    real_ctx: bool = False        # настоящее слово, которое при контексте маловероятно, проверить на опечатку
+    real_min_len: int = 3         # длина набранного для этой ветки не меньше
+    real_floor: float = -9.0      # проверять, только если логарифм вероятности набранного при контексте ниже
+    real_margin: float = 4.0      # перевес лучшего кандидата над набранным (в единицах оценки)
+    real_gap: float = 1.5         # перевес над вторым кандидатом
+    real_cand_zipf: float = 3.5   # кандидат не реже (Zipf)
+    real_keep_zipf: float = 6.0   # набранное слово такой частоты и выше не трогаем
 
 
 @dataclass
@@ -292,7 +305,8 @@ class Corrector:
     # --- решение ---
     def correctable(self, word: str) -> bool:
         """Слово вообще можно трогать: буквы одного алфавита, не капс, не короткое, не исключение."""
-        if len(word) < self.p.min_len or (len(word) > 1 and word.isupper()):
+        min_len = min(self.p.min_len, self.p.short_min) if self.p.short_ctx else self.p.min_len
+        if len(word) < min_len or (len(word) > 1 and word.isupper()):
             return False
         low = word.lower()
         if not all(WORD_OK_RE.fullmatch(part) for part in low.split("-")) or low in self.never:
@@ -371,7 +385,11 @@ class Corrector:
             start = not ctx
         name = word[:1].isupper() and not start
         low = word.lower()
+        if self.p.short_ctx and len(low) < self.p.min_len:
+            return self._correct_short(word, low, ctx, start, name)
         if self.known(low):
+            if self.p.real_ctx and len(low) >= self.p.real_min_len and "-" not in low:
+                return self._correct_real(word, low, ctx, start, name)
             return None
         if "-" in low:
             return self._correct_parts(word, ctx)
@@ -389,6 +407,96 @@ class Corrector:
         if over < self.p.margin or gap < self.p.ambiguity:
             fix.word = ""
         if name and self.p.name_strict and (best[2] > self.p.name_max_cost or over < self.p.name_margin):
+            fix.word = ""
+        return fix
+
+    def _near_candidates(self, low: str, min_zipf: float) -> set[str]:
+        """Кандидаты в одну правку нужного вида в том же алфавите не реже min_zipf."""
+        cyr = any("а" <= ch <= "я" or ch == "ё" for ch in low)
+        letters = typo.RU if cyr else typo.EN
+        raw: set[str] = set(_near_subs(low))
+        n = len(low)
+        for i in range(n - 1):
+            if low[i] != low[i + 1]:
+                raw.add(low[:i] + low[i + 1] + low[i] + low[i + 2:])
+        for i in range(n + 1):
+            for ch in letters:
+                raw.add(low[:i] + ch + low[i:])
+        if n >= 2:
+            for i, ch in enumerate(low):
+                prev = low[i - 1] if i > 0 else ""
+                nxt = low[i + 1] if i + 1 < n else ""
+                if (ch == prev or ch == nxt
+                        or (prev and ch in typo.neighbors(prev))
+                        or (nxt and ch in typo.neighbors(nxt))):
+                    raw.add(low[:i] + low[i + 1:])
+        raw.discard(low)
+        out = {w for w in raw if w and self.zipf_any(w) >= min_zipf}
+        if "ё" not in low:
+            out = {w.replace("ё", "е") for w in out}
+            out.discard(low)
+        return out
+
+    def _short_candidates(self, low: str) -> set[str]:
+        """Кандидаты для короткого слова (1-2 буквы): только одна правка нужного вида в том же алфавите."""
+        return self._near_candidates(low, self.p.short_cand_zipf)
+
+    def _real_candidates(self, low: str) -> set[str]:
+        """Кандидаты для настоящего слова: только одна правка нужного вида в том же алфавите."""
+        return self._near_candidates(low, self.p.real_cand_zipf)
+
+    def _correct_short(self, word: str, low: str, ctx: list[str], start: bool, name: bool) -> Fix | None:
+        """Исправление короткого слова (короче min_len) по контексту."""
+        p = self.p
+        if start or not ctx or name:
+            return None
+        z = self.zipf_any(low)
+        if z >= p.short_keep_zipf:
+            return None
+        cands = sorted(self._short_candidates(low))
+        if not cands:
+            return None
+        scored = []
+        for w, pr in zip(cands, self.prior(ctx, cands)):
+            cost, k = _ops(low, w, p)
+            scored.append((p.lm_weight * pr - cost, w, cost, k, pr))
+        scored.sort(reverse=True)
+        best = scored[0]
+        gap = best[0] - scored[1][0] if len(scored) > 1 else 99.0
+        keep = self.prior(ctx, [low])[0] if z > 0 else p.keep
+        over = best[0] - p.lm_weight * keep
+        fix = Fix(word=_recase(word, best[1]), typed=word, score=over, gap=gap, cost=best[2], edits=best[3],
+                  candidates=[(w, round(s, 2)) for s, w, *_ in scored[:5]])
+        if over < p.short_margin or gap < p.short_gap:
+            fix.word = ""
+        return fix
+
+    def _correct_real(self, word: str, low: str, ctx: list[str], start: bool, name: bool) -> Fix | None:
+        """Исправление настоящего слова, маловероятного в данном контексте."""
+        p = self.p
+        if start or not ctx or name:
+            return None
+        if self.zipf_any(low) >= p.real_keep_zipf:
+            return None
+        if self.extra is not None and self.extra(low) > 0:
+            return None
+        keep = self.prior(ctx, [low])[0]
+        if keep >= p.real_floor:
+            return None
+        cands = sorted(self._real_candidates(low))
+        if not cands:
+            return None
+        scored = []
+        for w, pr in zip(cands, self.prior(ctx, cands)):
+            cost, k = _ops(low, w, p)
+            scored.append((p.lm_weight * pr - cost, w, cost, k, pr))
+        scored.sort(reverse=True)
+        best = scored[0]
+        gap = best[0] - scored[1][0] if len(scored) > 1 else 99.0
+        over = best[0] - p.lm_weight * keep
+        fix = Fix(word=_recase(word, best[1]), typed=word, score=over, gap=gap, cost=best[2], edits=best[3],
+                  candidates=[(w, round(s, 2)) for s, w, *_ in scored[:5]])
+        if over < p.real_margin or gap < p.real_gap:
             fix.word = ""
         return fix
 
