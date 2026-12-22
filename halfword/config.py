@@ -152,6 +152,7 @@ class Config:
     layout_auto_off: list[str] = field(default_factory=lambda: list(DEFAULT_AUTO_OFF))  # программы без автозамены
     # опечатка в законченном слове («напсиал » → «написал »): off — не трогать, auto — исправлять на разделителе
     typo_mode: str = "off"
+    typo_phrase: bool = False       # на точке, ! и ? выбрать слова предложения заново с учётом соседей справа
     typo_never: list[str] = field(default_factory=list)     # слова, которые не исправлять (вторая отмена автозамены)
     typo_dev_log: bool = False      # режим разработчика: каждое закрытое слово и решение исправителя с текстом в DEV_DIR
     snippets: dict[str, str] = field(default_factory=dict)  # свои сокращения: «спс» → «спасибо»

@@ -21,7 +21,7 @@ from dataclasses import replace as dc_replace
 
 from . import config as C
 from . import autocorrect as AC
-from . import lm, rerank
+from . import lm, phrase, rerank
 from . import panel
 from . import updater as U
 from . import version
@@ -68,6 +68,9 @@ SWITCH_CHECK_MS = 150  # через сколько проверить, что о
 SWITCH_OVERRIDE_S = 0.4  # столько хук переводит нажатия в новой раскладке, не спрашивая окно
 MANUAL_UNDO_S = 3.0    # повторная ручная клавиша за это время откатывает перевод
 SELECTION_MAX = 2000   # выделение длиннее ручная клавиша не переводит: целиком его из поля не прочитать
+PHRASE_BACK = 120      # перерешение фразы: заменять слова не дальше стольких символов от курсора
+PHRASE_BACK_PACED = 40  # то же там, где вставка идёт с паузами (INSERT_PACE)
+PHRASE_MS = 180        # не успели решить за столько — фразу не трогаем (хук держит ввод до GATE_MAX_S)
 USER_KNOWN = 3          # автоисправление: своё слово, набранное столько раз, исправлять нельзя
 PUB_KNOWN = 3           # и слово общей модели с таким счётом
 LAYOUT_STATE_MAX = 500  # столько слов со счётчиком отказов храним (самые давние забываем)
@@ -612,7 +615,10 @@ class App:
         if (self._typo_mode() != "auto" or self.corrector is None or self._auto_off() or self.password
                 or not (ch.isspace() or ch in GATE_DELIMS) or self.undo is not None):
             return  # undo взведён — это слово только что исправила раскладка
-        got = AC.last_word(self.buf[:-1])
+        t0 = time.perf_counter()
+        got, glued = AC.last_word(self.buf[:-1]), False
+        if got is None:
+            got, glued = AC.glued_word(self.buf[:-1]), True
         if got is None:
             return
         word, ctx, start = got
@@ -620,6 +626,10 @@ class App:
             return  # отменённое не трогаем
         fx = self.corrector.correct(word, ctx, start)
         dev = getattr(self.cfg, "typo_dev_log", False)
+        if glued:
+            fx = self._glue_fix(word, fx)
+        elif ch in phrase.END_CHARS and self._phrase_auto(ch, word, fx, t0):
+            return
         if dev:
             self._dev(self._dev_decision(word, ctx, start, fx))
         if fx is None or not fx.word:
@@ -638,27 +648,114 @@ class App:
         fix = LayoutFix(erase=len(word) + 1, insert=fx.word + ch, original=word + ch, to_cyr=cyr, words=1,
                         margin=fx.score, auto=True, closed=True, switch=False)
         learned = self.learned
-        if learned and learned[0] == self._end() - 1 and learned[-1].lower() == word.lower() and " " in fx.word:
+        if glued and fx.word.strip().lower() == word.lower():
+            learned = None  # добавлен только пробел: слово выучено верно
+        elif learned and learned[0] == self._end() - 1 and learned[-1].lower() == word.lower() and " " in fx.word.strip():
             self.predictor.user.unlearn(*learned[1:])  # склейку забываем, два слова не учим
             learned = None
         elif learned and learned[0] == self._end() - 1 and learned[-1].lower() == word.lower():
             # набранное уже выучено на разделителе: учим задуманное слово вместо опечатки
             self.predictor.user.unlearn(*learned[1:])
-            self.predictor.user.learn(learned[1], learned[2], fx.word)
-            learned = self.learned = (learned[0] - len(word) + len(fx.word), learned[1], learned[2], fx.word)
+            self.predictor.user.learn(learned[1], learned[2], fx.word.strip())
+            learned = self.learned = (learned[0] - len(word) + len(fx.word), learned[1], learned[2], fx.word.strip())
         else:
             learned = None
+        if not glued:
+            self._typo_note(self._end() - 1 - len(word), word, fx.word)
+        self._typo_apply(fix, [len(word)], learned=learned, plain=glued)
+        log.debug("автоисправление опечатки (%s правки)", fx.edits)
+
+    def _typo_apply(self, fix, lens: list[int], learned=None, plain: bool = False):
+        """Заменить хвост буфера и поля и взвести отмену. plain — отмена ничему не учит (фраза, пробел после знака)."""
         self._hide()
-        self.usage.typo_done("accepted", len(word), self.exe)
+        for n in lens:
+            self.usage.typo_done("accepted", n, self.exe)
         self.buf = self.buf[:max(0, len(self.buf) - fix.erase)]
         self._append(fix.insert)
         self.sync_due = self.pending_reload = False
         self.suggestion = None
-        self.undo = {"fix": fix, "prev": 0, "end": self._end(), "typo": True, "learned": learned,
-                     "trusted": self.sync_ok and self.exe not in TERMINAL_EXES}
+        self.undo = {"fix": fix, "prev": 0, "end": self._end(), "typo": True, "learned": learned, "plain": plain,
+                     "lens": lens, "trusted": self.sync_ok and self.exe not in TERMINAL_EXES}
         self.shared.undo_armed = True
         self._insert(fix.insert, erase=fix.erase)
-        log.debug("автоисправление опечатки (%s правки)", fx.edits)
+
+    def _typo_note(self, pos: int, typed: str, now: str):
+        """Запомнить (в памяти), что было набрано на месте исправленного слова: нужно перерешению фразы."""
+        if getattr(self, "typo_hist", None) is None:
+            self.typo_hist = deque(maxlen=50)
+        self.typo_hist.append((pos, typed, now))
+
+    def _glue_fix(self, word: str, fx):
+        """Пробел, пропущенный после знака: известное слово (или уже исправленное) с пробелом перед ним."""
+        now = fx.word if fx is not None and fx.word else word
+        if self.corrector.zipf_any(now.lower()) <= 0 and " " not in now:
+            return None
+        if fx is None:
+            return AC.Fix(word=" " + now, typed=word, score=0.0, gap=0.0, cost=0.0, edits=1)
+        return dc_replace(fx, word=" " + now)
+
+    def _phrase_auto(self, ch: str, word: str, fx, t0: float) -> bool:
+        """Предложение закрыто знаком: выбрать слова заново с учётом соседей справа (phrase.rescore) и заменить
+        хвост одной вставкой вместе с исправлением последнего слова. False — менять нечего."""
+        if not getattr(self.cfg, "typo_phrase", False):
+            return False
+        text = self.buf[:-1]
+        spans = phrase.tokens(text)
+        if len(spans) < 2 or spans[-1][1] != len(text) or text[spans[-1][0]:] != word:
+            return False
+        was = {(pos, now): typed for pos, typed, now in getattr(self, "typo_hist", None) or ()}
+        undone = set(getattr(self, "undone_words", []))
+        floor = getattr(self, "layout_floor", 0)
+        back = PHRASE_BACK_PACED if (self.exe or "") in INSERT_PACE else PHRASE_BACK
+        toks, free = [], []
+        for k, (a, b, plain) in enumerate(spans):
+            now = text[a:b]
+            typed = was.get((self.buf_off + a, now), now)
+            if k == len(spans) - 1 and fx is not None and fx.word:
+                now = fx.word
+            toks.append((typed, now, k == 0))
+            free.append(plain and len(text) - a <= back and self.buf_off + a >= floor
+                        and typed.lower() not in undone)
+        left = PHRASE_MS - (time.perf_counter() - t0) * 1000
+        if left <= 0:
+            return False
+        got = phrase.rescore(self.corrector, toks, movable=free.__getitem__, max_ms=left)
+        new = {i: AC._recase(toks[i][1], w) for i, w, _g in got}
+        if not new:
+            return False
+        if fx is not None and fx.word:
+            new.setdefault(len(spans) - 1, fx.word)
+        new = {i: w for i, w in new.items() if w != text[spans[i][0]:spans[i][1]]}
+        if not new:
+            return True   # фраза вернула последнее слово как набрано: одиночное исправление не нужно
+        first = spans[min(new)][0]
+        out, at = "", first
+        for i in sorted(new):
+            a, b, _plain = spans[i]
+            out += text[at:a] + new[i]
+            at = b
+        out += text[at:] + ch
+        old = text[first:] + ch
+        field = self.caret.text_before_caret(len(old) + SYNC_LAG + 1)
+        if (field and not self._field_ok(field)) or self.shared.gate_expired or self._typed_ahead():
+            self._dev({"ev": "skip", "typed": word, "why": "phrase"})
+            return True   # решать по устаревшему тексту нельзя и одному слову
+        learned = self.learned
+        last = len(spans) - 1
+        if last in new and " " not in new[last] and learned and learned[0] == self._end() - 1 \
+                and learned[-1].lower() == word.lower():
+            self.predictor.user.unlearn(*learned[1:])
+            self.predictor.user.learn(learned[1], learned[2], new[last])
+        self.learned = None
+        self._dev({"ev": "phrase", "was": old, "now": out,
+                   "words": [[toks[i][0], toks[i][1], w] for i, w in sorted(new.items())]})
+        cyr = any("а" <= c <= "я" or c == "ё" for c in out.lower())
+        self.typo_hist = None
+        self._typo_apply(LayoutFix(erase=len(old), insert=out, original=old, to_cyr=cyr, words=len(new), margin=0.0,
+                                   auto=True, closed=True, switch=False),
+                         [spans[i][1] - spans[i][0] for i in sorted(new)], plain=True)
+        log.debug("перерешение фразы (%s слов)", len(new))
+        return True
 
     def _self_fix(self, ch: str):
         """Журнал разработчика: слово стёрли Backspace и набрали заново. На разделителе после новой версии пишется
@@ -727,6 +824,11 @@ class App:
         """Отмена автоисправления: набранное слово — настоящее. Учим его (с полным весом, без испытательного
         срока), вторая отмена того же слова — в исключения typo_never."""
         fix = u.get("full", u["fix"])
+        if u.get("plain"):
+            for n in u.get("lens", ()):
+                self.usage.typo_done("undone", n, self.exe)
+            self._dev({"ev": "undone", "typed": fix.original.strip()})
+            return
         word = fix.original.strip().strip("".join(GATE_DELIMS)).lower()
         learned = u.get("learned")
         if learned:

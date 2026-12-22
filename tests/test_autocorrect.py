@@ -365,6 +365,71 @@ class AppTypoTest(unittest.TestCase):
         self.assertEqual(self.me.predictor.user.uni.get("в доме", 0), 0)
 
 
+    def phrase_app(self, exe="telegram.exe"):
+        lex = _MemLex({"мы": 6.5, "купили": 5.0, "лом": 4.0, "дом": 5.5, "у": 6.8, "реки": 5.0})
+        lm = _FakeLM({("мы", "купили"): {"лом": -7.0, "дом": -6.5}, ("мы", "купили", "лом"): {"у": -9.0, "реки": -20.0},
+                      ("мы", "купили", "лом", "у"): {"реки": -16.0},
+                      ("мы", "купили", "дом"): {"у": -1.0}, ("мы", "купили", "дом", "у"): {"реки": -2.0}})
+        self.me._set_corrector(AC.Corrector([lex], lm=lm, params=AC.Params(split_ctx=False)))
+        self.me.corrector.context_cands = None
+        self.me.exe = exe
+        self.me.cfg.typo_phrase = True
+
+    def test_phrase_fixes_real_word_at_period_and_undo(self):
+        """Настоящее слово заменяется на точке по словам справа; отмена возвращает всю фразу и ничему не учит."""
+        self.phrase_app()
+        self.type_("Мы купили лом у реки")
+        self.assertEqual(self.field.text, "Мы купили лом у реки")
+        with mock.patch.object(A.phrase, "forms", lambda w: ()):
+            self.type_(".")
+            self.assertEqual(self.field.text, "Мы купили дом у реки.")
+            self.assertEqual(self.me.buf, self.field.text)
+            self.me._handle("layout_undo")
+            self.me._handle("layout_undo")
+            self.assertEqual(self.field.text, "Мы купили лом у реки")
+            self.assertEqual(len(self.rows("undone")), 1)
+            self.assertEqual(self.me.cfg.typo_never, [])
+            self.type_(".")
+        self.assertEqual(self.field.text, "Мы купили лом у реки.")
+
+    def test_phrase_off_and_late(self):
+        self.phrase_app()
+        with mock.patch.object(A.phrase, "forms", lambda w: ()):
+            self.me.cfg.typo_phrase = False
+            self.type_("Мы купили лом у реки.")
+            self.assertEqual(self.field.text, "Мы купили лом у реки.")
+            self.me.cfg.typo_phrase = True
+            with mock.patch.object(A, "PHRASE_MS", 0):
+                self.type_(" Мы купили лом у реки.")
+        self.assertTrue(self.field.text.endswith(" Мы купили лом у реки."))
+
+    def test_missed_space_after_comma(self):
+        self.type_("он написал,письмо ")
+        self.assertEqual(self.field.text, "он написал, письмо ")
+        self.assertEqual(self.me.buf, self.field.text)
+        self.me._handle("layout_undo")
+        self.me._handle("layout_undo")
+        self.assertEqual(self.field.text, "он написал,письмо")
+        self.assertEqual(self.me.cfg.typo_never, [])
+        self.type_(" ")
+        self.assertEqual(self.field.text, "он написал,письмо ")
+
+    def test_missed_space_and_typo(self):
+        self.type_("он пришел,напсиал ")
+        self.assertEqual(self.field.text, "он пришел, написал ")
+
+
+class GluedWordTest(unittest.TestCase):
+    def test_glued(self):
+        self.assertEqual(AC.glued_word("вот дом,кошка"), ("кошка", ["вот", "дом"], False))
+        self.assertEqual(AC.glued_word("вот дом.Кошка"), ("Кошка", [], True))
+        self.assertEqual(AC.glued_word("да,я")[0], "я")
+
+    def test_not_glued(self):
+        for s in ("т.е", "и т.д", "пример.рф", "site.com", "1,5", "а,б", "дом, кошка", "print,file", "путь/дом,кошка"):
+            self.assertIsNone(AC.glued_word(s), s)
+
+
 class _FakeCorrector:
     def __init__(self, fixes):
         self.fixes = fixes

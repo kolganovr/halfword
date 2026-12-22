@@ -46,6 +46,28 @@ def last_word(text: str) -> tuple[str, list[str], bool] | None:
     return m.group(0), ctx, start
 
 
+GLUED_RE = re.compile(r"(?:^|[\s\"«(])([а-яё]{2,})([,;:.!?])([а-яё]+)$", re.IGNORECASE)
+GLUED_ONE = frozenset("яивсукоа")           # слово из одной буквы после запятой
+NOT_AFTER_DOT = frozenset(("рф", "ру", "рус", "ком", "орг", "нет", "онлайн", "док", "москва", "дети", "сайт"))
+
+
+def glued_word(text: str) -> tuple[str, list[str], bool] | None:
+    """Слово, перед которым пропущен пробел после знака ("дом,кошка"): как last_word, или None. Только кириллица:
+    в латинице это адреса и код. После точки строже: сокращения ("т.е.") и адреса ("пример.рф") не трогаются."""
+    m = GLUED_RE.search(text)
+    if m is None:
+        return None
+    left, sep, word = m.groups()
+    low = word.lower()
+    if len(word) == 1 and (sep != "," or low not in GLUED_ONE):
+        return None
+    if sep in ".:" and (len(left) < 3 or len(word) < 3 or low in NOT_AFTER_DOT):
+        return None
+    if left.isupper() or word.isupper() and len(word) > 1:
+        return None
+    return last_word(text[:m.start(3)] + " " + word)
+
+
 @dataclass
 class Params:
     swap: float = 2.0         # цена перестановки соседних букв
@@ -105,6 +127,12 @@ class Params:
     split_two_zipf: float = 5.0  # часть из двух букв не реже (Zipf)   # порог частоты (Zipf) для однобуквенной части
     split_cost: float = 4.0       # цена пропущенного пробела (как цена правки в оценке)
     split_margin: float = 3.0     # перевес разреза над "как набрано" и над лучшим обычным кандидатом
+    phrase_top: int = 6           # перерешение фразы (phrase.py): сколько вторых вариантов исправителя брать
+    phrase_beam: int = 8          # ширина луча
+    phrase_real: float = 1.5      # плата за замену настоящего слова
+    phrase_margin: float = 0.5    # выигрыш каждой замены отдельно не меньше
+    phrase_real_margin: float = 1.5  # то же, если набрано настоящее слово
+    phrase_right: int = 2         # на сколько слов вправо от выбора учитывать слова без вариантов
 
 
 @dataclass
