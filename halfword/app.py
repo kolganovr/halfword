@@ -151,7 +151,20 @@ def field_agrees(buf: str, field: str, lag_max: int = SYNC_LAG, ahead: int = 0) 
         n = min(len(b0), len(fj))
         if n >= 2 and b0[-n:] == fj[-n:]:
             return True
-    return "\n" in buf and _line_agrees(_ws_free(buf[buf.rindex("\n") + 1:]), f, lag_max, ahead)
+    if "\n" not in buf:
+        return False
+    line = _ws_free(buf[buf.rindex("\n") + 1:])
+    if "\n" in field and _last_line_agrees(line, _ws_free(field[field.rindex("\n") + 1:]), lag_max, ahead):
+        return True
+    return _line_agrees(line, f, lag_max, ahead)
+
+
+def _last_line_agrees(line: str, last: str, lag_max: int, ahead: int) -> bool:
+    """Браузер отдаёт перед полем чата текст страницы, и начало нового сообщения стоит сразу после перевода строки.
+    Строка буфера и последняя строка поля сравниваются целиком: так верим и одной-двум буквам."""
+    if any(line[:len(line) - lag] == last for lag in range(min(lag_max, len(line)) + 1)):
+        return True
+    return bool(line) and any(line == last[:len(last) - j] for j in range(1, min(ahead, len(last) - 1) + 1))
 
 
 def _line_agrees(line: str, f: str, lag_max: int, ahead: int) -> bool:
@@ -215,13 +228,18 @@ def field_merge(buf: str, field: str, lag_max: int = SYNC_LAG, keyed: str = "") 
     """
     f = field.rstrip(" ")
     fs = _nospace(f)
+    ks = _nospace(keyed)
+    if len(ks) >= 2 and not fs.endswith(ks):
+        for j in range(1, min(lag_max, len(f) - 1) + 1):
+            if _nospace(f[:len(f) - j]).endswith(ks):
+                # поле впереди: события последних букв (и пробела перед ними) ещё в очереди и допишут их сами
+                return f[:len(f) - j].rstrip(" ") + keyed[len(keyed.rstrip(" ")):]
     for k in range(1, min(lag_max, len(buf)) + 1):
         head = buf[:len(buf) - k].rstrip(" ")
         hs = _nospace(head)
         m = min(8, len(hs), len(fs))
         if m >= 2 and fs[-m:] == hs[-m:]:
             return join_field(f, buf[len(head):])
-    ks = _nospace(keyed)
     if ks and not fs.endswith(ks):
         for k in range(1, len(keyed)):
             head = keyed[:len(keyed) - k]
