@@ -34,7 +34,7 @@ from .overlay import Overlay
 from .stats import Stats
 from .trainer import Trainer
 from .usage import MissWatch, Usage, layout_info, place
-from .winhook import (GATE_DELIMS, LANG_ENGLISH, LANG_RUSSIAN, MAGIC, VK_BACK, VK_RIGHT, VK_TAB, Hook, Shared,
+from .winhook import (GATE_DELIMS, LANG_ENGLISH, LANG_RUSSIAN, MAGIC, VK_BACK, VK_RIGHT, VK_TAB, Hook, Shared, main_stack,
                       focus_hkl, layout_pair, primary_lang, process_name, send_key, send_text, switch_layout,
                       user32, window_header, winmm)
 
@@ -74,6 +74,9 @@ PHRASE_MS = 180        # не успели решить за столько — 
 USER_KNOWN = 3          # автоисправление: своё слово, набранное столько раз, исправлять нельзя
 PUB_KNOWN = 3           # и слово общей модели с таким счётом
 LAYOUT_STATE_MAX = 500  # столько слов со счётчиком отказов храним (самые давние забываем)
+EXIT_WAIT_S = 3.0       # «Выход» из трея: главный поток столько не начинает выход, значит, висит, завершаем сами (T-168)
+SHUTDOWN_WAIT_S = 10.0  # и столько ждём сам выход (остановка llama-server до 5 с, сохранение)
+EXIT_CLEAN_S = 1.0      # уборка перед принудительным выходом не дольше: её замки может держать зависший поток
 POLL_FAST_MS = 8       # шаг главного цикла, пока печатают
 POLL_STEPS = ((2.0, POLL_FAST_MS), (5.0, 25), (15.0, 50))  # секунд без нажатий → шаг, мс
 POLL_IDLE_MS = 100     # шаг в простое: событие из хука или потока будит цикл сразу (WakeQueue)
@@ -367,6 +370,7 @@ class App:
         self.cw_ratio = 0.5   # ширина символа / высота строки, подстраивается по ходу
         self.last_save = time.time()
         self.tray = None
+        self._stopping, self._stopped = threading.Event(), threading.Event()  # выход начат, выход закончен
         cfg = self.cfg
         self.llm = LLM(cfg.llm_model, cfg.llm_threads, ctx=cfg.llm_ctx)
         self.llm_installing = None  # строка прогресса, пока скачивается модель
@@ -2589,7 +2593,7 @@ class App:
             M("Отменить переобучение", lambda: self.trainer.cancel(), visible=running),
             SEP,
             M("Папка данных", lambda: os.startfile(C.DATA_DIR)),
-            M("Выход", put(lambda: self.root.quit())),
+            M("Выход", self._request_exit),
         )
         self._icon_state = self._tray_state()
         self.tray = pystray.Icon("halfword", self._icons[self._icon_state], "Halfword: подсказки при наборе", menu)
@@ -2602,7 +2606,34 @@ class App:
         if self.panel:
             webbrowser.open(self.panel.url + ("#" + tab if tab else ""))
 
+    def _request_exit(self):
+        """«Выход» из трея (поток трея): просим главный цикл, а если он висит, завершаем процесс сами."""
+        self.cmds.put(self.root.quit)
+        threading.Thread(target=self._exit_guard, daemon=True, name="exit-guard").start()
+
+    def _exit_guard(self):
+        if self._stopping.wait(EXIT_WAIT_S) and self._stopped.wait(SHUTDOWN_WAIT_S):
+            return
+        # модель и статистику отсюда не сохраняем: главный поток мог зависнуть посреди записи; теряется набранное
+        # после последнего автосохранения (SAVE_EVERY_S). llama-server закроется сам (Job Object)
+        try:
+            t = threading.Thread(target=self._exit_clean, daemon=True, name="exit-clean")
+            t.start()
+            t.join(EXIT_CLEAN_S)
+        finally:
+            os._exit(1)
+
+    def _exit_clean(self):
+        try:
+            log.error("главный поток не отвечает, завершаю процесс принудительно\n%s", main_stack())
+            if self.tray:
+                self.tray.visible = False  # иначе мёртвая иконка висит, пока на неё не наведут мышь
+            self.trainer.cancel()
+        except Exception:
+            log.exception("принудительный выход")
+
     def _shutdown(self):
+        self._stopping.set()
         if self.panel:
             self.panel.stop()
         self.trainer.cancel()  # дочерний процесс обучения не должен пережить приложение
@@ -2613,6 +2644,7 @@ class App:
         if self.tray:
             self.tray.stop()
         log.info("остановлено")
+        self._stopped.set()
 
 
 def main():
