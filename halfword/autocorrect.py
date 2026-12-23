@@ -24,7 +24,7 @@ LN10 = math.log(10)
 _RU_KEYS = frozenset("".join(typo.ROWS["ru"]))
 _EN_KEYS = frozenset("".join(typo.ROWS["en"]))
 WORD_OK_RE = re.compile(r"[а-яёa-z]+")
-LAST_WORD_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*$")
+LAST_WORD_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*\Z")
 CTX_WORD_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
 SENT_END_RE = re.compile(r"(^|[.!?…\n])[\"»)\s]*$")
 
@@ -46,7 +46,7 @@ def last_word(text: str) -> tuple[str, list[str], bool] | None:
     return m.group(0), ctx, start
 
 
-GLUED_RE = re.compile(r"(?:^|[\s\"«(])([а-яё]{2,})([,;:.!?])([а-яё]+)$", re.IGNORECASE)
+GLUED_RE = re.compile(r"(?:^|[\s\"«(])([а-яё]{2,})([,;:.!?])([а-яё]+)\Z", re.IGNORECASE)
 GLUED_ONE = frozenset("яивсукоа")           # слово из одной буквы после запятой
 NOT_AFTER_DOT = frozenset(("рф", "ру", "рус", "ком", "орг", "нет", "онлайн", "док", "москва", "дети", "сайт"))
 
@@ -132,6 +132,7 @@ class Params:
     phrase_real: float = 1.5      # плата за замену настоящего слова
     phrase_margin: float = 0.5    # выигрыш каждой замены отдельно не меньше
     phrase_real_margin: float = 1.5  # то же, если набрано настоящее слово
+    enter_gap: float = 2.0        # перед Enter (отменить нельзя): перевес над вторым кандидатом не меньше
     phrase_right: int = 2         # на сколько слов вправо от выбора учитывать слова без вариантов
 
 

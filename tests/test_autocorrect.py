@@ -3,6 +3,7 @@
 import difflib
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -364,6 +365,190 @@ class AppTypoTest(unittest.TestCase):
         self.assertEqual(self.field.text, "тихо вдоме")
         self.assertEqual(self.me.predictor.user.uni.get("в доме", 0), 0)
 
+
+    def test_enter_fixes_last_word_without_undo(self):
+        self.type_("он напсиал")
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "он написал")
+        self.assertEqual(self.me.buf, "он написал")
+        self.assertFalse(self.me.shared.undo_armed)
+        self.assertEqual(len(self.rows("accepted")), 1)
+        self.me._handle("enter")
+        self.assertEqual(self.me.predictor.user.uni.get("напсиал", 0), 0)
+        self.assertGreater(self.me.predictor.user.uni.get("написал", 0), 0)
+
+    def test_enter_keeps_undone_known_and_weak(self):
+        self.type_("он написал")
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "он написал")
+        self.type_(" напсиал ")
+        self.me._handle("layout_undo")
+        self.me._handle("layout_undo")
+        self.type_(" и напсиал")
+        before = self.field.text
+        self.me._handle("enter_fix")           # отменённое слово перед Enter не трогаем
+        self.assertEqual(self.field.text, before)
+        self.assertTrue(before.endswith("и напсиал"))
+
+    def test_enter_needs_bigger_gap(self):
+        self.type_("он напсиал")
+        with mock.patch.object(self.me.corrector.p, "enter_gap", 1000.0):
+            self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "он напсиал")
+
+    def test_enter_terminal_latin_untouched(self):
+        fix = AC.Fix(word="commit", typed="comimt", score=9.0, gap=9.0, cost=1.0, edits=1)
+        self.me.cfg.layout_auto_off = []
+        self.type_("git comimt")
+        with mock.patch.object(self.me.corrector, "correct", lambda *a: fix):
+            self.me.exe = "windowsterminal.exe"
+            self.me._handle("enter_fix")
+            self.assertEqual(self.field.text, "git comimt")
+            self.me.exe = "telegram.exe"
+            self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "git commit")
+
+    def test_enter_terminal_cyrillic_fixed(self):
+        self.me.cfg.layout_auto_off = []           # иначе автозамен в терминале нет совсем
+        self.type_("он напсиал")
+        self.me.exe = "windowsterminal.exe"
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "он написал")
+
+    def enter_kept(self, text="он напсиал"):
+        """Enter без исправления: текст поля и буфер прежние, в статистике замен нет."""
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, text)
+        self.assertEqual(self.me.buf, text)
+        self.assertEqual(self.rows("accepted"), [])
+
+    def test_enter_refused_by_settings_and_window(self):
+        self.type_("он напсиал")
+        me = self.me
+        for name, change in (("режим", mock.patch.object(me.cfg, "typo_mode", "off")),
+                             ("исправитель грузится", mock.patch.object(me, "corrector", None)),
+                             ("программа без автозамены", mock.patch.object(me.cfg, "layout_auto_off", [me.exe])),
+                             ("пароль", mock.patch.object(me, "password", True))):
+            with self.subTest(name), change:
+                self.enter_kept()
+        me._handle("enter_fix")                   # без отказов то же слово исправляется
+        self.assertEqual(self.field.text, "он написал")
+
+    def test_enter_refused_when_late_or_field_differs(self):
+        self.type_("он напсиал")
+        me = self.me
+        with self.subTest("сторож уже отпустил Enter"), mock.patch.object(me.shared, "gate_expired", True):
+            self.enter_kept()
+        with self.subTest("в окне набрано дальше"), mock.patch.object(me.shared, "passed_seq", 5):
+            self.enter_kept()
+        for field in ("он напсиалa", "совсем другое"):
+            with self.subTest(field), mock.patch.object(me.caret, "text_before_caret", lambda n, f=field: f):
+                self.enter_kept()
+        for field in ("Страница\nон напсиал", "Страница\nон напси"):   # поле совпадает или отстаёт
+            with self.subTest(field), mock.patch.object(me.caret, "text_before_caret", lambda n, f=field: f):
+                me._handle("enter_fix")
+                self.assertEqual(self.field.text, "он написал")
+            self.field.text = me.buf = "он напсиал"
+
+    def test_enter_refused_for_name_and_not_a_word(self):
+        for text in ("это Напсиал", "он написал", "путь/напсиал", "напсиал2", "он напсиал ", ""):
+            with self.subTest(text):
+                self.me._reset_buf()
+                self.field.text = ""
+                self.type_(text) if not text.endswith(" ") else None
+                if text.endswith(" "):
+                    self.field.text = self.me.buf = text
+                self.enter_kept(text)
+
+    def test_enter_second_time_leaves_sent_word(self):
+        """Прошлое сообщение ушло с опечаткой, поле пустое, снова Enter: слово из прошлой строки не печатается."""
+        self.type_("он напсиал")
+        self.me._handle("enter")
+        self.field.text = ""
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "")
+        self.type_(" ")                           # и пробел в начале новой строки его не исправляет
+        self.assertEqual(self.field.text, " ")
+
+    def test_enter_keeps_word_undone_at_comma_in_terminal(self):
+        """В терминале отмены на диск не считаются: слово, возвращённое у запятой, помним и без знака."""
+        self.me.cfg.learn, self.me.cfg.layout_auto_off = False, []
+        self.type_("и ")
+        self.me.exe = "windowsterminal.exe"
+        self.type_("он напсиал,")
+        self.assertEqual(self.field.text, "и он написал,")
+        self.me._handle("layout_undo")
+        self.me._handle("layout_undo")
+        self.assertEqual(self.field.text, "и он напсиал")
+        self.type_(" и напсиал")
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "и он напсиал и напсиал")
+
+    def test_enter_keeps_word_undone_before_restart(self):
+        self.me.layout_state = {"typo_undo": {self.me._reject_key("typo напсиал"): 1}}
+        self.type_("он напсиал")
+        self.enter_kept()
+
+    def test_enter_inside_word_untouched(self):
+        """Курсор поставлен внутрь слова: перед ним только начало, исправлять его нельзя."""
+        me = self.me
+        self.type_("он напсиал")
+        me.caret.text_after_caret = lambda n=1: "и"
+        me._handle("reset", "nav")
+        me.need_check, me.buf = False, "он напсиал"
+        self.enter_kept()
+        for after in ("", " и", "\n", "\xa0", ".", None):
+            with self.subTest(after):
+                self.field.text = me.buf = "он напсиал"
+                me.caret.text_after_caret = lambda n=1, a=after: a
+                me._handle("enter_fix")
+                self.assertEqual(self.field.text, "он написал")
+
+    def test_enter_wrong_layout_word_left_to_layout(self):
+        """Автозамена раскладки выключена: слово в чужой раскладке не опечатка, хоть и похоже на другое слово."""
+        fix = AC.Fix(word="cheryl", typed="ctreyl", score=9.0, gap=9.0, cost=1.0, edits=1)
+        me = self.me
+        self.type_("ctreyl")
+        me.pair, me.layout_floor = None, 0
+        with mock.patch.object(me.corrector, "correct", lambda *a: fix):
+            for mode in ("suggest", "off"):
+                me.cfg.layout_mode = mode
+                me.layout = SimpleNamespace(detect_end=lambda text: SimpleNamespace(auto=True))
+                self.enter_kept("ctreyl")
+            me.layout = SimpleNamespace(detect_end=lambda text: None)
+            me._handle("enter_fix")
+        self.assertEqual(self.field.text, "cheryl")
+
+    def test_enter_released_by_watchdog_during_decision(self):
+        """Сторож гейта срабатывает между проверкой и стиранием: Enter уходит один раз и после замены."""
+        me, sent = self.me, []
+
+        def enter(vk, *a):
+            sent.append(self.field.text)
+            self.field.text = ""
+
+        hook = W.Hook(A.queue.Queue(), me.shared)
+        self.type_("он напсиал")
+        dogs = []
+
+        def hide():
+            t = threading.Thread(target=hook._gate_timeout, args=(me.shared.gate_seq,), daemon=True)
+            t.start()
+            t.join(0.2)
+            dogs.append(t)
+
+        with mock.patch.object(W, "send_key_shifted", enter), mock.patch.object(hook, "_watch_gate", lambda seq: None), \
+                mock.patch.object(me.overlay, "hide", hide):
+            me.hook = hook
+            self.assertTrue(hook._gate_enter(W.KBDLLHOOKSTRUCT(vkCode=W.VK_RETURN), False))
+            me.shared.handling_seq = me.shared.gate_seq
+            me._handle("enter_fix")
+            hook.release_held()
+            for t in dogs:
+                t.join(5)
+        self.assertEqual(sent, ["он написал"])
+        self.assertEqual(self.field.text, "")
+        self.assertFalse(me.shared.inserting or me.shared.gated or me.shared.typing)
 
     def phrase_app(self, exe="telegram.exe"):
         lex = _MemLex({"мы": 6.5, "купили": 5.0, "лом": 4.0, "дом": 5.5, "у": 6.8, "реки": 5.0})

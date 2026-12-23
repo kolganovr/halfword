@@ -648,6 +648,18 @@ class LayoutAppTest(unittest.TestCase):
         self.assertEqual(self.field.text, "ghbdtn ghbdtn")
         self.assertEqual(len(self.rows("accepted")), 1)   # только первая, отменённая
 
+    def test_enter_fix_skips_start_of_word_before_moved_caret(self):
+        """Курсор поставлен внутрь слова («ghb|dtn»): перевести перед Enter можно только слово целиком."""
+        self.type_("ghb")
+        self.me.caret.text_after_caret = lambda n=1: "dtn"
+        self.me._handle("reset", "nav")
+        self.me.need_check, self.me.buf, self.me.layout_floor = False, "ghb", 0
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.ops, [])
+        self.me.caret.text_after_caret = lambda n=1: ""
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "при")
+
     def test_enter_fix_leaves_right_word_and_suggest_mode(self):
         self.type_("привет")
         self.me._handle("enter_fix")

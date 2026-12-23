@@ -358,6 +358,7 @@ class App:
         self.blocked = False
         self.password = False
         self.need_check = True
+        self.caret_moved = True      # курсор ставили мышью, стрелками или сменой окна: может стоять внутри слова
         self.dismissed = False
         self.suggestion = None
         self.last_seq = 0
@@ -1072,33 +1073,94 @@ class App:
         return any(w.startswith(start) or (len(w) >= least and start.startswith(w))
                    for w in getattr(self, "undone_words", ()))
 
-    def _layout_enter(self):
-        """Enter при автозамене (T-158): последнее слово исправить без пробела после него.
+    def _layout_enter(self) -> bool:
+        """Enter при автозамене (T-158): последнее слово исправить без пробела после него. → True, если слово набрано
+        в чужой раскладке (исправлено или нарочно оставлено): опечатку в нём не ищем.
 
         Хук придержал сам Enter и повторит его после решения; отмену Backspace не взводим: сообщение уже уйдёт.
         """
-        if (self._layout_mode() != "auto" or self.layout is None or self.pair is None or not self.pair.ok
-                or self._auto_off() or self.password):
-            return
+        if getattr(self, "layout", None) is None or self._auto_off() or self.password:
+            return False
         if self.pending_reload:
             self._sync_field()
         text = self._layout_text()
         fix = self.layout.detect_end(text) if text else None
-        if not fix or not fix.auto:
-            return
+        if not fix or not fix.auto or self._layout_mode() != "auto" or self.pair is None or not self.pair.ok:
+            return bool(fix)
         if self._undone_before(fix.original):
             log.debug("исправление перед Enter пропущено: это слово уже отменяли")
-            return
-        field = self.caret.text_before_caret(fix.erase + SYNC_LAG + 1)
-        if field and not self._field_ok(field):
-            log.debug("исправление перед Enter пропущено: поле не совпадает с буфером")
-            return
-        if self.shared.gate_expired:
-            return  # сторож уже отпустил Enter: сообщение могло уйти
-        if self._typed_ahead():
-            return
-        self._apply_layout(fix, "auto")
+            return True
+        why = self._enter_refused(fix.erase)
+        if why:
+            log.debug("исправление раскладки перед Enter пропущено: %s", why)
+            return True
+        try:
+            self._apply_layout(fix, "auto")
+        finally:
+            self.shared.typing = False
         log.debug("автозамена раскладки перед Enter (%s слов)", fix.words)
+        return True
+
+    def _enter_refused(self, erase: int) -> str:
+        """Последняя проверка перед заменой на Enter: почему нельзя стирать erase символов ("" — можно).
+
+        «Можно» занимает гейт (shared.typing): сторож уже не отпустит Enter между проверкой и стиранием. Снимает его
+        конец вставки, вызывающий обязан сделать это и при ошибке."""
+        field = self.caret.text_before_caret(erase + SYNC_LAG + 1)
+        if field and not self._field_ok(field):
+            return "field"
+        if getattr(self, "caret_moved", False) and _word_ch((self._after_caret() or " ")[0]):
+            return "inside"  # курсор поставили внутрь слова: перед ним только его начало
+        if self._typed_ahead():
+            return "late"
+        claim = getattr(self.hook, "claim_gate", None)
+        return "" if (claim() if claim else not self.shared.gate_expired) else "late"  # Enter уже отпущен: сообщение ушло
+
+    def _typo_enter(self):
+        """Enter придержан хуком: опечатка в последнем слове исправляется без разделителя после него.
+
+        Отменить нельзя (сообщение сразу уходит), поэтому строже, чем на пробеле: перевес над вторым кандидатом не
+        меньше Params.enter_gap, слова с большой буквы посреди предложения и уже отменённые не трогаются, в терминале
+        только кириллица (латиница там чаще команда)."""
+        if self._typo_mode() != "auto" or self.corrector is None or self._auto_off() or self.password:
+            return
+        if self.pending_reload:
+            self._sync_field()
+        got = AC.last_word(self.buf)
+        if got is None:
+            return
+        word, ctx, start = got
+        low = word.lower()
+        marks = "".join(GATE_DELIMS)  # отменённое помнится вместе со знаком, на котором исправляли
+        undone = any(low == w.strip(marks) for w in getattr(self, "undone_words", ()))
+        cyr = any("а" <= c <= "я" or c == "ё" for c in low)
+        if (self._end() - len(word) < getattr(self, "layout_floor", 0) or undone
+                or self._reject_key("typo " + low) in ((self.layout_state or {}).get("typo_undo") or {})
+                or (not cyr and self.exe in TERMINAL_EXES)):
+            return
+        fx = self.corrector.correct(word, ctx, start)
+        rec = {**self._dev_decision(word, ctx, start, fx), "enter": True}
+        weak = fx is None or not fx.word or fx.gap < self.corrector.p.enter_gap or (word[:1].isupper() and not start)
+        if weak and rec["why"] == "fix":
+            rec["why"] = "enter_weak"
+        self._dev(rec)
+        if weak:
+            return
+        why = self._enter_refused(len(word))
+        if why:
+            self._dev({"ev": "skip", "typed": word, "why": why})
+            return
+        try:
+            self._hide()
+            self.usage.typo_done("accepted", len(word), self.exe)
+            self.buf = self.buf[:len(self.buf) - len(word)]
+            self._append(fx.word)
+            self.sync_due = self.pending_reload = False
+            self.suggestion = None
+            self._insert(fx.word, erase=len(word))
+        finally:
+            self.shared.typing = False
+        log.debug("автоисправление опечатки перед Enter (%s правки)", fx.edits)
 
     def _typed_ahead(self) -> bool:
         """В окно уже ушли нажатия новее того, по которому решаем (T-174): стирание по буферу снесло бы их, а
@@ -1433,6 +1495,7 @@ class App:
             self.pending_reload = False
             self.sync_ok, self.sync_miss = True, 0
             self.keyed = ""
+            self.caret_moved = True
             self.exe = process_name(hwnd)
             self.blocked = self.exe in self.cfg.blacklist
             self.password = False
@@ -1496,7 +1559,8 @@ class App:
             self.usage.bs()
             self.dismissed = False
         elif kind == "enter_fix":
-            self._layout_enter()  # хук придержал Enter: решить по последнему слову, Enter повторится после
+            if not self._layout_enter():  # хук придержал Enter: решить по последнему слову, Enter повторится после
+                self._typo_enter()
             return True
         elif kind == "enter":
             # буфер не стираем: предыдущие абзацы и сообщения — контекст для LLM
@@ -1505,6 +1569,7 @@ class App:
             if self.buf:
                 self._append("\n")
             self.need_check = True
+            self.caret_moved = False  # дальше набор идёт с начала новой строки: внутри слова курсор не стоит
             self.anchor = None
             self.dismissed = False
             self.erase = None
@@ -1521,7 +1586,7 @@ class App:
             self._reset_buf()
             self.keyed = ""
             self.inword = None
-            self.need_check = True
+            self.need_check = self.caret_moved = True
             self.pending_reload = False
         elif kind == "dismiss":
             s = self.suggestion

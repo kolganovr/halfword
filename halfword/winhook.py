@@ -716,9 +716,14 @@ class Hook:
     def _gate_timeout(self, seq: int):
         """Главный поток не решил по разделителю за GATE_MAX_S: набор не должен зависать — отпустить самим."""
         sh = self.shared
-        while sh.typing:  # идёт наша вставка: она сама отпустит ввод в конце
-            time.sleep(0.01)
-        with self._held_lock:
+        while True:
+            while sh.typing:  # идёт наша вставка: она сама отпустит ввод в конце
+                time.sleep(0.01)
+            self._held_lock.acquire()
+            if not sh.typing:
+                break
+            self._held_lock.release()  # вставка заняла гейт (claim_gate), пока ждали замок
+        try:
             if not (sh.gated and sh.gate_seq == seq):
                 return
             sh.gate_expired = True
@@ -730,11 +735,22 @@ class Hook:
                 stalled = self._stuck >= STALL_GATES and not self._stall_seq
                 if stalled:
                     self._stall_seq = seq
+        finally:
+            self._held_lock.release()
         log.info("решение по раскладке не успело за %.0f мс — придержанный ввод отпущен", GATE_MAX_S * 1000)
         if stalled:
             log.warning("главный поток не отвечает (%s гейтов подряд): ввод больше не придерживаю, пока не оживёт\n%s",
                         self._stuck, main_stack())
         self.release_held(force=True)
+
+    def claim_gate(self) -> bool:
+        """Главный поток сейчас начнёт стирать: сторож ждёт конца вставки. False — ввод уже отпущен, стирать нельзя."""
+        sh = self.shared
+        with self._held_lock:
+            if sh.gate_expired:
+                return False
+            sh.typing = True
+            return True
 
     def _main_stalled(self) -> bool:
         """Главный поток висит (T-166): придержанный ввод он не отпустит, а сторож отпускает его вслепую и
