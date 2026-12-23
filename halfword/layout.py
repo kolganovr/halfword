@@ -44,6 +44,9 @@ TECH_SHAPES = (
 )
 # русский сленг в начале строки: «v,? gjpdjybv» → «мб, позвоним» (T-127); переводим только в кириллицу
 SLANG = frozenset("мб хз кст пжлст пж ок спс щас ща норм плз крч оч".split())
+# имена из кода и команды без гласных: их начало совпадает с русским словом («fcnt» = «асте», «pthr» = «зерк»), а в
+# английском словаре их нет. Посреди слова такие не переводим, ждём следующую букву или пробел (T-178)
+CODE_NAMES = ("fcntl", "pthread", "pthreads", "gmtime")
 EMAIL_LAT_RE = re.compile(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.([A-Za-z]{2,6})")
 URLISH_RE = re.compile(r"://|^www\.|@.*\.|[\\_]|\w/\w|\.(?:com|org|net|ru|io|py|js|json|md|txt|exe|html)\b", re.I)
 
@@ -875,6 +878,8 @@ class LayoutDetector:
             return None
         if any(w.startswith(t.core.lower()) for w in self.never):
             return None  # начало слова из исключений: подождём целого
+        if t.to_cyr and any(w.startswith(t.core.lower()) for w in CODE_NAMES):
+            return None
         one = LayoutFix(erase=len(t.core), insert=t.conv_core, original=t.core, to_cyr=t.to_cyr, words=1,
                         margin=margin, auto=True, closed=False)
         # слова слева — те же правила, что у законченной цепочки: там они смотрят на closed
