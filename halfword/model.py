@@ -520,6 +520,7 @@ class Predictor:
         self.rr_min_rest = 3    # ... если дописать не меньше стольких букв
         # T-199: новая установка, своих текстов нет — показом управляют деревья для новичка (_fresh_pick)
         self.rr_fresh = False
+        self.rr_last = None         # последнее решение решающей модели (слово, вероятность, порог, букв дописать) для песочницы
         self.rr_fresh_t = 0.45      # показать вариант с вероятностью от стольких, если дописать rr_min_rest буквы
         self.rr_fresh_step = 0.05   # ... и на столько меньше за каждую следующую букву
         self.rr_fresh_max = 9       # ... до стольких букв: дальше порог не снижается
@@ -837,6 +838,7 @@ class Predictor:
         """layout_text — текст для детектора раскладки, если он короче text (после «нижней границы»: что уже
         отменили или отклонили). Пустая строка — раскладку не проверять."""
         c2, c1, prefix, sent_start, ends_space = parse_context(text)
+        self.rr_last = None
         if prefix and self.snippets:
             s = self._snippet(text, prefix)
             if s:
@@ -870,7 +872,7 @@ class Predictor:
         if s is None and lex and not self.lex_before_pub:
             s = self._lex(prefix, sent_start)
         if self.rerank is not None and text.strip() and (s is None or (s.level in RR.LEVELS and not s.replace)):
-            pick = self._fresh_pick if self._fresh_on() else self._rerank_pick
+            pick = self._fresh_pick if self.fresh_on() else self._rerank_pick
             s = pick(text, c2, c1, prefix, sent_start, s)
         return s
 
@@ -910,6 +912,7 @@ class Predictor:
             sc = [score(x) for x in X]
         j = max(range(len(sc)), key=sc.__getitem__)
         pj = 1.0 / (1.0 + math.exp(-sc[j]))
+        self.rr_last = (words[j], pj, self.rr_t_new if s is None else self.rr_t_rep, len(words[j]) - len(prefix))
         if s is not None:
             if X[j][24]:
                 return s
@@ -922,7 +925,7 @@ class Predictor:
         word = match_case(self.surface(words[j]), prefix, sent_start)
         return Suggestion(insert=word[len(prefix):], word=word, confidence=pj, level="rr", whole_word=True)
 
-    def _fresh_on(self) -> bool:
+    def fresh_on(self) -> bool:
         """Деревья новой установки учились при пустой модели своих текстов и вместе с общей: без этого не их случай."""
         return self.rr_fresh and self.lm is not None and self.pub is not None and not self.base.uni
 
@@ -938,9 +941,9 @@ class Predictor:
         j = max(range(len(sc)), key=sc.__getitem__)
         p = 1.0 / (1.0 + math.exp(-sc[j]))
         rest = len(words[j]) - len(prefix)
-        if rest < self.rr_min_rest:
-            return None
-        if p < self.rr_fresh_t - self.rr_fresh_step * (min(rest, self.rr_fresh_max) - self.rr_min_rest):
+        need = self.rr_fresh_t - self.rr_fresh_step * max(0, min(rest, self.rr_fresh_max) - self.rr_min_rest)
+        self.rr_last = (words[j], p, need, rest)
+        if rest < self.rr_min_rest or p < need:
             return None
         word = match_case(self.pub.surface(words[j]), prefix, sent_start)  # большие буквы имён знает общая модель
         return Suggestion(insert=word[len(prefix):], word=word, confidence=p, level="rr", whole_word=True)

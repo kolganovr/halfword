@@ -401,6 +401,42 @@ class ApiTest(PanelBase):
         self.assertIn("ниже порога", js["explain"]["why"])
         self.assertAlmostEqual(js["explain"]["need"], 0.99 + 2 * self.app.predictor.short_penalty)
 
+    def test_sandbox_explain_newcomer(self):
+        """Своих текстов нет: причина и порог от решающей модели новой установки, варианты из общей модели."""
+        from tests.test_fresh_rerank import newcomer
+        ask = lambda text: self.req("POST", "/api/sandbox", {"text": text})[1]
+        self.app.predictor = newcomer({4: 0.41})
+        js = ask("Привет, ка")
+        self.assertEqual((js["suggestion"]["level"], round(js["explain"]["need"], 2)), ("rr", 0.40))
+        self.assertTrue(js["top"])
+        self.app.predictor = newcomer({4: 0.30})
+        js = ask("Привет, ка")
+        self.assertIsNone(js["suggestion"])
+        self.assertIn("30% ниже порога 40%", js["explain"]["why"])
+        self.app.predictor = newcomer({2: 0.99})
+        self.assertIn("короче минимальной", ask("Привет, каза")["explain"]["why"])
+        self.assertIn("уже дописано", ask("Привет, казань")["explain"]["why"])
+        self.assertIn("не знает", ask("Щъщъ")["explain"]["why"])
+
+    def test_sandbox_explain_rare_beginning(self):
+        """Мало известных слов с таким началом: названа уверенность с поправкой, а не "короткая подсказка"."""
+        self.app.predictor.ev_prior = 1000.0
+        self.app.predictor.stem_cover = 1.01
+        e = self.req("POST", "/api/sandbox", {"text": "Привет, как де"})[1]["explain"]
+        self.assertLess(e["conf"], e["need"])
+        self.assertIn("ниже порога", e["why"])
+
+    def test_sandbox_explain_shared_model(self):
+        """Своя модель слова не знает: причину называет общая, со своим порогом."""
+        p = self.app.predictor
+        p.pub = Predictor(BaseModel.train(["Синяя лодка. Синий лес. Синее море."] * 3), p.user)
+        p.pub.ev_prior, p.pub.min_conf_word, p.pub.stem_cover = 0.0, 0.97, 1.01
+        js = self.req("POST", "/api/sandbox", {"text": "Там был сини"})[1]
+        self.assertIsNone(js["suggestion"])
+        self.assertIn("общая", js["explain"]["why"])
+        self.assertAlmostEqual(js["explain"]["need"], 0.97)
+        self.assertTrue(js["top"])
+
     def test_sandbox_llm(self):
         self.app.llm.ready = False
         self.assertEqual(self.req("POST", "/api/sandbox/llm", {"text": "Привет, как де"})[1],

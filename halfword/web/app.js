@@ -912,7 +912,7 @@ async function usage() {
     const [u, bl, ty] = await Promise.all([api("/api/usage?days=" + days), api("/api/blacklist"), api("/api/typo").catch(() => null)]);
     const L = u.layout && u.layout.n ? u.layout : null;
     const T = ty ? typoSec(ty) : null;
-    if (!u.total && !L) { put(box, T || empty("За этот период в журнале пусто", "Поработайте с включёнными подсказками — исходы появятся здесь.")); return; }
+    if (!u.total && !L) { put(box, empty("За этот период в журнале пусто", "Поработайте с включёнными подсказками — исходы появятся здесь."), T); return; }
     if (!u.total) { put(box, layoutSec(L), T); return; }  // были только исправления раскладки и опечаток
     const srcName = k => (u.sources.find(s => s.src === k) || {}).name || k;
     const part = [];
