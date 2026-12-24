@@ -237,6 +237,15 @@ TRIAL_DAYS = 3       # столько разных дней набора — и 
 LAST_COPY_S = 86400  # целую копию выученного обновлять раз в сутки
 
 
+def _milli(n: float) -> int:
+    return round(n * 1000)
+
+
+def _mass_of(base: float, own: int) -> float:
+    """Масса под префиксом: база и личные счёты (в тысячных) с их весом."""
+    return base + own * USER_WEIGHT / 1000
+
+
 class UserModel:
     """Счётчики набранного руками. Хранятся только счёты, не сырой текст."""
 
@@ -546,9 +555,10 @@ class Predictor:
             return
         self._ckey, self._cver = key, u.version
         self._ukeys: list[str] | None = None  # личный словарь по алфавиту — для bisect, как у базы
-        self._upos: dict[str, int] = {}       # слово → место в счётчике (порядок сложения масс)
-        self._unext = 0
-        self._uent: dict[str, tuple] = {}     # префикс → (масса униграмм, личные слова по убыванию счёта, все ли)
+        # счёты в целых тысячных: сумма не зависит от порядка сложения, и её можно поправить, а не считать заново
+        self._umilli: dict[str, int] = {}
+        # префикс → (масса униграмм, личные слова по убыванию счёта, все ли, масса базы, личные счёты в тысячных)
+        self._uent: dict[str, tuple] = {}
         self._next_cache: dict[tuple, list[str]] = {}
 
     def _replay(self, u: UserModel) -> bool:
@@ -561,17 +571,20 @@ class Predictor:
 
     def _apply(self, w: str, delta: int):
         """Счёт слова w изменился на delta: поправить индекс и записи префиксов w."""
+        if self._ukeys is None:
+            return  # записей ещё нет
         u = self.user.uni
         n = u.get(w, 0)
-        new = delta > 0 and n == delta  # слово только что появилось — в конце счётчика
-        if self._ukeys is not None:
-            if n > 0 and w not in self._upos:
+        milli, was = _milli(n), self._umilli.get(w)
+        if n > 0:
+            if was is None:
                 bisect.insort(self._ukeys, w)
-                self._upos[w] = self._unext
-                self._unext += 1
-            elif n <= 0 and w in self._upos:
-                del self._ukeys[bisect.bisect_left(self._ukeys, w)]
-                del self._upos[w]
+            self._umilli[w] = milli
+        elif was is not None:
+            del self._ukeys[bisect.bisect_left(self._ukeys, w)]
+            del self._umilli[w]
+            milli = 0
+        diff = milli - (was or 0)
         eligible = not (w.startswith("<") or w in self.banned)
         key = lambda x: (-u[x], x)
         for i in range(len(w) + 1):
@@ -579,11 +592,8 @@ class Predictor:
             ent = self._uent.get(k)
             if ent is None:
                 continue
-            mass, lst, full = ent
-            if new:
-                mass += u[w] * USER_WEIGHT  # тот же шаг, что был бы последним в сумме по счётчику
-            else:
-                mass = self._user_mass(k)
+            _mass, lst, full, base, own = ent
+            own += diff
             if eligible:
                 if w in lst:
                     if delta < 0 and not full:
@@ -594,27 +604,18 @@ class Predictor:
                     lst = sorted(lst + [w], key=key)
                     if not full:
                         lst.pop()
-            self._uent[k] = (mass, lst, full)
-
-    def _user_mass(self, p: str) -> float:
-        lo, hi = self.base.prefix_range(p)
-        mass = float(self.base.cum[hi] - self.base.cum[lo])
-        u = self.user.uni
-        for w in self._user_words(p):  # тот же порядок сложения, что при переборе счётчика: масса совпадает до бита
-            mass += u[w] * USER_WEIGHT
-        return mass
+            self._uent[k] = (_mass_of(base, own), lst, full, base, own)
 
     def _user_words(self, p: str) -> list[str]:
-        """Личные слова под префиксом в порядке счётчика (без перебора всего словаря)."""
-        if not p:
-            return list(self.user.uni)
+        """Личные слова под префиксом (без перебора всего словаря)."""
         if self._ukeys is None:
             self._ukeys = sorted(self.user.uni)
-            self._upos = {w: i for i, w in enumerate(self.user.uni)}
-            self._unext = len(self._upos)
+            self._umilli = {w: _milli(n) for w, n in self.user.uni.items()}
+        if not p:
+            return self._ukeys
         lo = bisect.bisect_left(self._ukeys, p)
         hi = bisect.bisect_left(self._ukeys, p + "\uffff")
-        return sorted(self._ukeys[lo:hi], key=self._upos.__getitem__)
+        return self._ukeys[lo:hi]
 
     def _user_entry(self, p: str, need: int) -> tuple:
         """→ (масса униграмм под префиксом: база + личное, личные слова по убыванию счёта, список полный?).
@@ -624,15 +625,17 @@ class Predictor:
         if ent is not None and (ent[2] or len(ent[1]) >= need):
             return ent
         u = self.user.uni
-        mass = self._user_mass(p)
-        ok = [w for w in self._user_words(p) if not (w.startswith("<") or w in self.banned)]
+        words = self._user_words(p)
+        lo, hi = self.base.prefix_range(p)
+        base, own = float(self.base.cum[hi] - self.base.cum[lo]), sum(map(self._umilli.__getitem__, words))
+        ok = [w for w in words if not (w.startswith("<") or w in self.banned)]
         n = max(need, 64)
         key = lambda w: (-u[w], w)
         full = len(ok) <= n
         top = sorted(ok, key=key) if full else heapq.nsmallest(n, ok, key=key)
         if len(self._uent) > 2000:
             self._uent.clear()
-        ent = self._uent[p] = (mass, top, full)
+        ent = self._uent[p] = (_mass_of(base, own), top, full, base, own)
         return ent
 
     def _level(self, level: str, key: str, prefix: str) -> tuple[Counter, float]:
@@ -694,7 +697,7 @@ class Predictor:
         else:
             need = top + len(cand)  # с запасом: лидеры по счёту могут уже быть среди кандидатов
             while True:
-                _m, by_count, full = self._user_entry(p, need)
+                _m, by_count, full = self._user_entry(p, need)[:3]
                 extra = [w for w in by_count if w not in cand][:top]
                 if len(extra) >= top or full:
                     cand.update(extra)
