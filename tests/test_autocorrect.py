@@ -574,6 +574,12 @@ class AppTypoTest(unittest.TestCase):
                 self.type_("Елси ")
                 self.assertEqual(self.field.text, want)
 
+    def test_field_resync_without_fixed_word_allows_refusal(self):
+        """Из поля пришёл короткий кусок, исправленного слова в нём нет: где оно, неизвестно."""
+        self.type_("Елси успею. ")
+        self.me._reset_buf("ею. ")
+        self.assertIsNone(self.me.typo_last[3])
+
     def test_enter_remembers_undo_from_unknown_field(self):
         self.me.unsure_state = {"typo_undo": {self.me._reject_key("typo напсиал"): 1}}
         self.type_("он напсиал")

@@ -1772,8 +1772,9 @@ class App:
         self.buf_off += len(self.buf) + 1
         self.buf = text[-BUF_MAX:]
         last = getattr(self, "typo_last", None)
-        if text and last is not None and last[3] is not None:
-            self.typo_last = (*last[:3], last[3] + self._end() - end)  # сверка с полем: исправленное стоит, где стояло
+        at = last[3] + self._end() - end if text and last is not None and last[3] is not None else 0
+        if at > self.buf_off:
+            self.typo_last = (*last[:3], at)  # сверка с полем: исправленное стоит, где стояло
         else:
             self._typo_moved()
         self.erase = None

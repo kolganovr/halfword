@@ -87,7 +87,7 @@ class FreshPickTest(unittest.TestCase):
     def test_names_keep_capital_letter_of_shared_model(self):
         p = newcomer({4: 0.9})
         p.pub.base.case["казань"] = "Казань"
-        self.assertEqual(p.suggest("Поездка в Ка").word, "Казань")
+        self.assertEqual(p.suggest("Поездка в ка").word, "Казань")  # начало набрано строчными
 
     def test_columns(self):
         p = newcomer({4: 0.9})
