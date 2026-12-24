@@ -76,6 +76,41 @@ def window(toks: list[str]) -> list[str]:
     return toks[-CTX:]
 
 
+class Trees:
+    """Отдельный набор деревьев, который считает тот же модуль: оценка строк признаков (модуль mod — массивы)."""
+
+    def __init__(self, lib, mod):
+        n = len(mod.FEAT)
+        self.lib, self.ncol = lib, mod.NCOL
+        self.t = lib.hwlm_trees_new(
+            n, (ctypes.c_uint32 * n)(*mod.FEAT), (ctypes.c_double * n)(*mod.THR), (ctypes.c_int32 * n)(*mod.LEFT),
+            (ctypes.c_int32 * n)(*mod.RIGHT), len(mod.VAL), (ctypes.c_double * len(mod.VAL))(*mod.VAL),
+            len(mod.ROOTS), (ctypes.c_int32 * len(mod.ROOTS))(*mod.ROOTS), self.ncol)
+        if not self.t:
+            raise OSError("hwlm: деревья не прошли проверку")
+        self.xbuf = (ctypes.c_double * (MAXC * self.ncol))()
+        self.obuf = (ctypes.c_double * MAXC)()
+
+    def score(self, X: list[list[float]]) -> list[float]:
+        n, nc = min(len(X), MAXC), self.ncol
+        for i in range(n):
+            self.xbuf[i * nc:(i + 1) * nc] = X[i]
+        if self.lib.hwlm_trees_score(self.t, self.xbuf, n, nc, self.obuf) != 0:
+            raise OSError("hwlm_trees_score")
+        return self.obuf[:n]
+
+    def close(self):
+        if self.t:
+            self.lib.hwlm_trees_free(self.t)
+            self.t = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 class LM:
     def __init__(self, dll: Path = DLL, weights: Path = WEIGHTS, norm: int = NORM, trees: bool = True):
         self.lib = ctypes.CDLL(str(dll))
@@ -91,6 +126,7 @@ class LM:
                                        ctypes.POINTER(ctypes.c_double)]
         self.t = None
         self.h = None
+        self._fresh = None
         f.hwlm_load.restype = ctypes.c_void_p
         f.hwlm_load.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
         f.hwlm_free.argtypes = [ctypes.c_void_p]
@@ -125,6 +161,17 @@ class LM:
         self.t, self.ncol = t, ncol
         self.xbuf = (ctypes.c_double * (MAXC * ncol))()
         self.obuf = (ctypes.c_double * MAXC)()
+
+    def load_fresh(self):
+        """Деревья новой установки (rerank_trees_fresh.py): файл 400 КБ, читать заранее, а не на первом нажатии."""
+        if self._fresh is None:
+            from . import rerank_trees_fresh as T
+            self._fresh = Trees(self.lib, T)
+
+    def fresh_score(self, X: list[list[float]]) -> list[float]:
+        """Логиты деревьев новой установки."""
+        self.load_fresh()
+        return self._fresh.score(X)
 
     def score(self, X: list[list[float]]) -> list[float]:
         """Логиты решающей модели для строк признаков (по ncol чисел)."""

@@ -223,6 +223,7 @@ def make_predictor(base: BaseModel, cfg, overrides: dict | None = None) -> Predi
     p.lexicons = typo.default_lexicons()  # в приложении — словари детектора раскладки
     p.rerank = rerank.load_score() if getattr(cfg, "rerank", False) else None  # D-060
     p.lm = lm.load() if p.rerank is not None and getattr(cfg, "lm", False) else None  # T-122
+    p.rr_fresh = getattr(cfg, "rerank_fresh", False)  # T-199
     for k, v in (overrides or {}).items():
         if k.startswith("pub."):
             continue

@@ -450,6 +450,9 @@ class App:
         p.doc_weight = DOC_WEIGHT if cfg.doc_cache else 0.0
         p.rerank = rerank.load_score() if getattr(cfg, "rerank", True) else None  # T-086, D-060
         p.lm = lm.load() if p.rerank is not None and getattr(cfg, "lm", True) else None  # T-122
+        p.rr_fresh = getattr(cfg, "rerank_fresh", False)  # T-199
+        if p.rr_fresh and p.lm is not None and not p.base.uni:
+            p.lm.load_fresh()
         p.layout_fix = self._layout_mode() != "off"
         if self.layout:
             self.layout.never = {w.lower() for w in cfg.layout_never}
