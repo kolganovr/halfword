@@ -24,7 +24,7 @@ PREDICTOR_KEYS = ("min_conf_word", "min_conf_next", "min_support", "short_penalt
                   "levels_off", "tri_min_conf", "ev_prior", "stem_min_conf")
 # Умолчания новой установки (нет ни config.json, ни своей модели). У тех, кто уже пользуется, остаются прежние:
 # ключа нет в их config.json, значит, берётся умолчание поля Config.
-FRESH = {"stem_min_conf": 0.5, "pub_fallback": True}
+FRESH = {"stem_min_conf": 0.5, "pub_fallback": True, "typo_mode": "careful"}
 
 
 TEXTS_DIR = DATA_DIR / "texts"          # сюда можно просто положить свои .txt и .md
@@ -90,7 +90,7 @@ DEFAULT_AUTO_OFF = [
     "openconsole.exe",
 ]
 LAYOUT_MODES = ("off", "suggest", "auto")
-TYPO_MODES = ("off", "auto")
+TYPO_MODES = ("off", "careful", "auto")
 TYPO_INDEX_FILE = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".halfword" / "typo_index.bin"
 LAYOUT_HOTKEYS = ("pause", "scroll_lock", "double_shift", "none")
 CHOICES = {"layout_mode": LAYOUT_MODES, "typo_mode": TYPO_MODES, "layout_hotkey": LAYOUT_HOTKEYS}
@@ -212,7 +212,8 @@ class Config:
     layout_hotkey: str = "pause"            # ручной перевод слова или выделения: pause | scroll_lock | double_shift | none
     layout_never: list[str] = field(default_factory=list)   # слова, которые не считать набранными не в той раскладке
     layout_auto_off: list[str] = field(default_factory=lambda: list(DEFAULT_AUTO_OFF))  # программы без автозамены
-    # опечатка в законченном слове («напсиал » → «написал »): off — не трогать, auto — исправлять на разделителе
+    # опечатка в законченном слове («напсиал » → «написал »): off — не трогать, careful — исправлять на разделителе только
+    # явные опечатки, auto — всё, что похоже на опечатку
     typo_mode: str = "off"
     typo_phrase: bool = False       # на точке, ! и ? выбрать слова предложения заново с учётом соседей справа
     typo_never: list[str] = field(default_factory=list)     # слова, которые не исправлять (вторая отмена автозамены)

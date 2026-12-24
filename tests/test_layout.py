@@ -528,12 +528,22 @@ class TechTokenTest(unittest.TestCase):
 
     def test_inword_leaves_code_names(self):
         """T-178: имена из кода, чьё начало по клавишам совпадает с русским словом."""
-        for name in ("fcntl", "pthread", "pthread_create", "pthreads", "gmtime", "Pthread"):
+        for name in ("fcntl", "pthread", "pthread_create", "pthreads", "gmtime", "Pthread", "cfg"):
             for i in range(4, len(name) + 1):
                 self.assertIsNone(self.det.detect_inword(name[:i]), name[:i])
             fix = self.det.detect(name + " ")
             self.assertFalse(fix and fix.auto, name)
         self.assertEqual(self.det.detect_inword("pthrf").insert, "зерка")  # разошлось с pthread: переводим
+
+    def test_code_name_goes_only_with_wrong_neighbour(self):
+        self.assertIsNone(self.fixed("правлю cfg "))
+        self.assertEqual(self.fixed("cfg ytn "), "сап нет ")
+
+    def test_hyphenated_word_with_own_frequent_part(self):
+        """Через дефис стоит частое русское слово, вторая часть незнакома: это не английский в чужой раскладке."""
+        self.assertIsNone(self.fixed("по-пгк "))
+        self.assertEqual(self.fixed("щт-дшту "), "on-line ")
+        self.assertEqual(self.fixed("ащддщц-гз "), "follow-up ")
 
     def test_inword_by_letters_when_not_in_lexicon(self):
         """Слова нет в словаре: с 5-й буквы, если набранное на английское не похоже, а перевод похож на русское."""

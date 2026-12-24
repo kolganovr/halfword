@@ -77,10 +77,21 @@ class ConfigDefaultsTest(unittest.TestCase):
                                          USER_MODEL=d / "user_model.json", BASE_MODEL=d / "base_model.pkl"):
                     c = C.Config.load()
                     self.assertEqual((c.stem_min_conf, c.pub_fallback), (stem, pub))
+                    self.assertEqual(c.typo_mode, "careful" if pub else "off")
                     c.save()
                     again = C.Config.load()  # второй запуск: значения записаны и не меняются
                 self.assertEqual((again.stem_min_conf, again.pub_fallback), (stem, pub))
+                self.assertEqual(again.typo_mode, "careful" if pub else "off")
                 self.assertEqual("putty.exe" in again.blacklist, pub)  # терминалы сверх прежнего списка: только новым
+
+    def test_chosen_typo_mode_survives_update(self):
+        """Кто сам включил или выключил исправление опечаток, у того режим прежний."""
+        for mode in ("off", "auto"):
+            with self.subTest(mode), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                (d / "config.json").write_text('{"typo_mode": "%s"}' % mode, encoding="utf-8")
+                with mock.patch.multiple(C, DATA_DIR=d, CONFIG_FILE=d / "config.json"):
+                    self.assertEqual(C.Config.load().typo_mode, mode)
 
     def test_stem_threshold(self):
         """Порог общей основы гасит неуверенную основу и пропускает уверенную; 0 — прежнее поведение."""

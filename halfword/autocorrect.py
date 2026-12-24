@@ -135,6 +135,16 @@ class Params:
     enter_gap: float = 2.0        # перед Enter (отменить нельзя): перевес над вторым кандидатом не меньше
     other_zipf: float = 5.0       # набранное в другой раскладке - слово такой частоты и выше: это не опечатка
     phrase_right: int = 2         # на сколько слов вправо от выбора учитывать слова без вариантов
+    latin: bool = True            # исправлять и слова латиницей
+    names: bool = True            # исправлять слово с большой буквы не в начале предложения (скорее имя)
+    morph_fix: bool = True        # исправлять слово, которое есть в морфословаре, но не в частотных
+    start_margin: float = 0.0     # слово с большой буквы в начале предложения: перевес над "как набрано" не меньше
+
+
+def careful() -> Params:
+    """Осторожный режим (typo_mode "careful"): только явные опечатки. Для тех, чьих слов и имён программа ещё не знает:
+    исправляет меньше, зато почти не трогает верные слова."""
+    return Params(margin=3.0, ambiguity=2.5, start_margin=5.0, short_ctx=False, latin=False, names=False, morph_fix=False)
 
 
 @dataclass
@@ -352,7 +362,7 @@ class Corrector:
             return False
         cyr = any("а" <= ch <= "я" or ch == "ё" for ch in low)
         lat = any("a" <= ch <= "z" for ch in low)
-        return cyr != lat
+        return cyr != lat and (cyr or self.p.latin)
 
     def other_layout(self, low: str) -> bool:
         """Те же клавиши в другой раскладке дают частое слово: набрано не в той раскладке, буквы исправлять нельзя."""
@@ -430,8 +440,11 @@ class Corrector:
             start = not ctx
         name = word[:1].isupper() and not start
         low = word.lower()
-        if self.other_layout(low):
+        if self.other_layout(low) or name and not self.p.names:
             return None
+        if not self.p.morph_fix and self.is_word is not None and self.is_word(low):
+            return None
+        margin = max(self.p.margin, self.p.start_margin) if word[:1].isupper() else self.p.margin
         if self.p.short_ctx and len(low) < self.p.min_len:
             return self._correct_short(word, low, ctx, start, name)
         if self.known(low):
@@ -449,7 +462,7 @@ class Corrector:
                 keep = self.keep_score(low, ctx)
                 over_split = sp_score - self.p.lm_weight * keep
                 best_regular = scored[0][0] if scored else -math.inf
-                if over_split >= self.p.split_margin and sp_score - best_regular >= self.p.split_margin:
+                if over_split >= max(margin, self.p.split_margin) and sp_score - best_regular >= self.p.split_margin:
                     joined = a + " " + b
                     sp_gap = sp_score - best_regular if scored else 99.0
                     cands = [(joined, round(sp_score, 2))] + [(w, round(s, 2)) for s, w, *_ in scored[:4]]
@@ -466,7 +479,7 @@ class Corrector:
         over = best[0] - self.p.lm_weight * keep
         fix = Fix(word=_recase(word, best[1]), typed=word, score=over, gap=gap, cost=best[2], edits=best[3],
                   candidates=[(w, round(s, 2)) for s, w, *_ in scored[:5]])
-        if over < self.p.margin or gap < self.p.ambiguity:
+        if over < margin or gap < self.p.ambiguity:
             fix.word = ""
         if name and self.p.name_strict and (best[2] > self.p.name_max_cost or over < self.p.name_margin):
             fix.word = ""
