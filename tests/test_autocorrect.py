@@ -266,6 +266,25 @@ class AppTypoTest(unittest.TestCase):
         self.type_(" напсиал ")
         self.assertTrue(self.field.text.endswith(" напсиал "))
 
+    def test_undo_in_unknown_field_leaves_nothing_on_disk(self):
+        """Не удалось узнать, пароль ли это: слово не учится и не пишется в config.json, но исправлять его перестаём."""
+        self.me.caret.is_password = lambda h: None
+        user = self.me.predictor.user
+        user.trial["напсиал"] = ["2026-01-01"]
+        for _ in range(2):
+            self.type_(" он напсиал ")
+            self.assertTrue(self.me.unsure)
+            self.assertTrue(self.field.text.endswith("он написал "))
+            self.me._handle("layout_undo")
+            self.me._handle("layout_undo")
+            self.assertTrue(self.field.text.endswith("он напсиал"))
+            self.assertEqual((self.me.cfg.typo_never, self.saved), ([], []))
+            self.assertFalse(C.LAYOUT_STATE_FILE.exists())
+            self.assertIn("напсиал", user.trial)
+            self.assertEqual(dict(user.uni), {})
+        self.type_(" напсиал ")
+        self.assertTrue(self.field.text.endswith(" напсиал "))
+
     def test_off_mode_and_known_word(self):
         self.type_("он написал ")
         self.assertEqual(self.field.text, "он написал ")

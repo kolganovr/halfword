@@ -1002,6 +1002,49 @@ class LayoutAppTest(unittest.TestCase):
         self.type_("ghbdtn ")
         self.assertIsNone(self.show())
 
+    def _nothing_on_disk(self):
+        self.assertEqual(self.me.cfg.layout_never, [])
+        self.assertEqual(self.saved, [])
+        self.assertFalse((Path(self.tmp.name) / "layout_state.json").exists())
+
+    def test_two_escapes_in_unknown_field_leave_nothing_on_disk(self):
+        """Не удалось узнать, пароль ли это: отказы считаются в памяти, плашка всё равно не вечная."""
+        self.me = self.make("suggest")
+        self.me.caret.is_password = lambda h: None
+        for _ in range(2):
+            self.type_("ghbdtn ")
+            self.assertTrue(self.me.unsure)
+            self.assertIsNotNone(self.show())
+            self.me._handle("dismiss")
+            self._nothing_on_disk()
+        self.type_("ghbdtn ")
+        self.assertIsNone(self.show())
+        self._nothing_on_disk()
+
+    def test_two_undos_in_unknown_field_leave_nothing_on_disk(self):
+        self.me.caret.is_password = lambda h: None
+        for _ in range(2):
+            self.type_(" ghbdtn ")
+            self.assertTrue(self.me.unsure)
+            self.assertTrue(self.field.text.endswith(" привет "))
+            self.undo()
+            self._nothing_on_disk()
+        self.type_(" ghbdtn ")
+        self.assertTrue(self.field.text.endswith(" ghbdtn "), self.field.text)
+
+    def test_unknown_field_does_not_leak_through_later_save(self):
+        """Счёт из неизвестного поля не попадает на диск и вместе с отказом в обычном поле."""
+        self.me.caret.is_password = lambda h: None
+        self.type_("ghbdtn ")
+        self.undo()
+        self.me.caret.is_password = lambda h: False
+        self.me._handle("reset", "click")
+        self.type_("rfr ")
+        self.assertFalse(self.me.unsure)
+        self.undo()
+        state = json.loads((Path(self.tmp.name) / "layout_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(state["undo"]), [self.me._reject_key("rfr")])
+
     def test_layout_state_keeps_no_text_and_is_capped(self):
         self.type_("ghbdtn ")
         self.undo()

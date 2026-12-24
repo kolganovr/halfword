@@ -167,8 +167,27 @@ class UserModelCase(Case):
                 self.user_file.write_bytes(raw)
                 m = UserModel.load(self.user_file, repair=True)
                 self.assertEqual(m.uni["ромашка"], 3)
-                self.assertTrue(m.dirty and m.recovered)
+                self.assertTrue(m.recovered)
                 self.assertEqual(SF.broken_copy(self.user_file).read_bytes(), raw)
+
+    def test_recovered_words_survive_crash_before_autosave(self):
+        """Программа упала сразу после восстановления: следующий запуск не должен принять это за удалённый файл."""
+        self._user("ромашка")
+        self.user_file.write_bytes(ZEROS)
+        for start in (1, 2, 3):
+            with self.subTest(start=start):
+                m = UserModel.load(self.user_file, repair=True)
+                self.assertEqual(m.uni["ромашка"], 3)
+                self.assertEqual(bool(m.recovered), start == 1)
+                self.assertTrue(self.user_file.exists() and SF.last_copy(self.user_file).exists())
+
+    def test_recovered_words_not_written_do_not_stop_start(self):
+        self._user("ромашка")
+        self.user_file.write_bytes(ZEROS)
+        with mock.patch("os.fsync", side_effect=OSError("диск")), self.assertLogs("halfword", "ERROR"):
+            m = UserModel.load(self.user_file, repair=True)
+        self.assertEqual(m.uni["ромашка"], 3)
+        self.assertTrue(m.dirty)  # запишет автосохранение
 
     def test_no_copy_starts_empty(self):
         self.user_file.write_bytes(ZEROS)

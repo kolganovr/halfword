@@ -348,6 +348,7 @@ class App:
     _pub_told = _pub_fail_told = False  # уже сказали, что общая модель качается или не скачалась
     miss = None            # MissWatch: пропуски раскладки для журнала
     layout_state = None    # счётчики отмен по словам (data/layout_state.json)
+    unsure_state = None    # те же счётчики из полей, где пароль не исключён: только в памяти, до выхода
     _poll_job = None       # запланированный круг _poll (after id)
     _poll_ms = POLL_FAST_MS
     _activity = 0.0        # monotonic последнего события хука
@@ -926,7 +927,8 @@ class App:
 
     def _typo_undone(self, u: dict):
         """Отмена автоисправления: набранное слово — настоящее. Учим его (с полным весом, без испытательного
-        срока), вторая отмена того же слова — в исключения typo_never."""
+        срока), вторая отмена того же слова — в исключения typo_never. В поле, где пароль не исключён, ничего не
+        учим и на диск не пишем: исключение действует до выхода."""
         fix = u.get("full", u["fix"])
         if u.get("plain"):
             for n in u.get("lens", ()):
@@ -940,16 +942,14 @@ class App:
             self.predictor.user.learn(learned[1], learned[2], word)
             self.learned = None
         trial = getattr(self.predictor.user, "confirm", None)
-        if trial is not None:
+        if trial is not None and not self.unsure:
             trial(word)
         self.usage.typo_done("undone", len(word), self.exe)
         self._dev({"ev": "undone", "typed": word})
         if not u.get("trusted", True):
             return
         key = self._reject_key("typo " + word)
-        if self.layout_state is None:
-            self.layout_state = {}
-        undo = self.layout_state.setdefault("typo_undo", {})
+        undo = self._reject_counts("typo_undo")
         n = undo.pop(key, 0) + 1
         undo[key] = n
         while len(undo) > LAYOUT_STATE_MAX:
@@ -957,17 +957,14 @@ class App:
         if n >= 2:
             undo.pop(key)
             if word not in self.cfg.typo_never:
-                self.cfg.typo_never.append(word)
-                self.cfg.save()
+                if not self.unsure:
+                    self.cfg.typo_never.append(word)
+                    self.cfg.save()
                 if self.corrector is not None:
                     self.corrector.never.add(word)
             self.usage.typo_done("never", len(word), self.exe)
             log.info("слово ушло в исключения автоисправления (после второй отмены)")
-        try:
-            C.LAYOUT_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            C.LAYOUT_STATE_FILE.write_text(json.dumps(self.layout_state, ensure_ascii=False), encoding="utf-8")
-        except OSError:
-            log.exception("не сохранил layout_state.json")
+        self._save_rejects()
 
     def layout_status(self) -> str:
         """Для панели: почему исправление раскладки не работает или что оно работает."""
@@ -1318,18 +1315,33 @@ class App:
 
     def _undone_before(self, original: str) -> bool:
         """Исправление этого текста (или одного из его слов) уже отменяли: есть счёт отказов в layout_state."""
-        undo = (self.layout_state or {}).get("undo") or {}
+        undo = {**((self.layout_state or {}).get("undo") or {}), **((self.unsure_state or {}).get("undo") or {})}
         return any(self._reject_key(t) in undo for t in [original, *original.split()] if t.strip())
+
+    def _reject_counts(self, name: str) -> dict:
+        """Счётчики отказов по хэшу слова. Не знаем, пароль ли это, — отдельные, которые на диск не попадут."""
+        attr = "unsure_state" if self.unsure else "layout_state"
+        if getattr(self, attr) is None:
+            setattr(self, attr, {})
+        return getattr(self, attr).setdefault(name, {})
+
+    def _save_rejects(self):
+        if self.unsure:
+            return
+        try:
+            C.LAYOUT_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            C.LAYOUT_STATE_FILE.write_text(json.dumps(self.layout_state, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            log.exception("не сохранил layout_state.json")
 
     def _count_reject(self, fix, info: dict):
         """Второй отказ от исправления того же слова (отмена автозамены или Esc на плашке) — в исключения (layout_never).
 
         Счётчики хранятся по хэшу слова, а не по тексту, и не больше LAYOUT_STATE_MAX: набранное на диск не пишем.
+        В поле, где пароль не исключён, и счёт, и исключение только в памяти.
         """
         key = self._reject_key(fix.original)
-        if self.layout_state is None:
-            self.layout_state = {}
-        undo = self.layout_state.setdefault("undo", {})
+        undo = self._reject_counts("undo")
         n = undo.pop(key, 0) + 1   # заново в конец: самые давние отказы забываются первыми
         undo[key] = n
         while len(undo) > LAYOUT_STATE_MAX:
@@ -1338,17 +1350,14 @@ class App:
             undo.pop(key)
             new = [w for w in self._never_words(fix.original) if w not in self.cfg.layout_never]
             if new:
-                self.cfg.layout_never.extend(new)
-                self.cfg.save()
+                if not self.unsure:
+                    self.cfg.layout_never.extend(new)
+                    self.cfg.save()
                 self.layout.never |= set(new)
                 self.layout._cache.clear()
             self.usage.layout_done("never", info, self.exe)
             log.info("слово ушло в исключения раскладки (после второй отмены)")
-        try:
-            C.LAYOUT_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            C.LAYOUT_STATE_FILE.write_text(json.dumps(self.layout_state, ensure_ascii=False), encoding="utf-8")
-        except OSError:
-            log.exception("не сохранил layout_state.json")
+        self._save_rejects()
 
     def _layout_key(self, vk: int) -> bool:
         """Ручная клавиша: повтор сразу после перевода откатывает; есть выделение — переводит его; иначе последнюю цепочку."""

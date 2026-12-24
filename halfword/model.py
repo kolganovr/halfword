@@ -398,6 +398,10 @@ class UserModel:
         m.recovered = ("Файл выученных слов испорчен, " + ("взял последнюю целую копию." if m.uni else "начинаю заново.")
                        + " Прежний файл: data/" + SF.broken_copy(path).name)
         m.dirty = True
+        try:  # сразу на диск: упади программа до автосохранения, следующий запуск счёл бы файл удалённым и стёр копию
+            m.save(path)
+        except OSError:
+            log.exception("не записал восстановленный user_model.json")
         return m
 
     @classmethod
