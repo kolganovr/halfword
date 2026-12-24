@@ -6,7 +6,7 @@ import re
 import unittest
 from pathlib import Path
 
-from halfword import config as C, lm as L, model as M, rerank as RR, updater as U
+from halfword import autocorrect as AC, config as C, lm as L, model as M, rerank as RR, updater as U
 
 ROOT = Path(__file__).resolve().parents[1]
 README = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -54,7 +54,10 @@ class ReadmeTest(unittest.TestCase):
             ("короче 3 символов не показываем", cfg.min_insert_chars, 3),
             ("меньше 180 мс) — только от 4 символов", (cfg.fast_typing_ms, cfg.fast_min_insert), (180, 4)),
             ("`max_extra_words`, по умолчанию 0", cfg.max_extra_words, 0),
-            ("По умолчанию исправление опечаток выключено", cfg.typo_mode, "off"),
+            ("**только явные опечатки** (`careful`, в новой установке)", C.FRESH["typo_mode"], "careful"),
+            ("Так остаётся у тех, кто обновился с прежней версии", cfg.typo_mode, "off"),
+            ("перевес исправления не меньше 3, перевес над вторым кандидатом не меньше 2.5",
+             (AC.careful().margin, AC.careful().ambiguity), (3.0, 2.5)),
             ("новая версия ставится\nтолько по нажатию", cfg.auto_update, False),
         ]
         for text, code, said in facts:

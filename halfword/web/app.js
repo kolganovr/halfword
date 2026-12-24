@@ -850,7 +850,7 @@ function layoutSec(L) {
 function typoSec(d) {
   const P3 = [["Сегодня", d.periods.today], ["7 дней", d.periods.d7], ["30 дней", d.periods.d30]];
   const M = d.periods.d30;
-  if (!M.n) return d.mode === "auto" ? sec("Исправление опечаток", "включено", h("p", { class: "muted" }, "За 30 дней исправлений не было.")) : null;
+  if (!M.n) return d.mode !== "off" ? sec("Исправление опечаток", "включено", h("p", { class: "muted" }, "За 30 дней исправлений не было.")) : null;
   const share = (x, n) => (n ? pct(x / n) : "—");
   const r = (name, f, sub) => h("tr", { class: sub ? "sub" : "" }, h("td", {}, name), P3.map(([, s]) => h("td", { class: "n" }, f(s))));
   const table = h("div", { class: "scroll" }, h("table", { class: "tbl" },
@@ -870,7 +870,7 @@ function typoSec(d) {
   const small = [
     Object.keys(M.by_len).length ? "по длине слова: " + Object.entries(M.by_len).map(([k, v]) => `${lenNames[k] || k} ${num(v.fixed)} (отмен ${share(v.undone, v.fixed)})`).join(", ") : null,
     M.apps.length ? "по программам: " + M.apps.map(a => `${a.app} ${num(a.fixed)}${a.undone ? ` (отмен ${num(a.undone)})` : ""}`).join(", ") : null,
-    d.mode !== "auto" ? "сейчас выключено, включить можно в настройках" : null,
+    d.mode === "off" ? "сейчас выключено, включить можно в настройках" : null,
   ].filter(Boolean);
   return sec("Исправление опечаток", h("span", {}, h("i", { class: "lg-fix" }), "исправлено ", h("i", { class: "lg-undo" }), "отменено"),
     table, bars, small.length ? h("p", { class: "small muted after" }, small.join(" · ")) : null,

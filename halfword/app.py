@@ -430,6 +430,7 @@ class App:
         self._icon_state = None
         self._menu_key = None
         self._pair_check = 0.0
+        self._typo_careful = False  # у исправителя пороги осторожного режима
         self.corrector = None       # автоисправление опечаток (T-167): грузится в потоке после словарей раскладки
         self._typo_loading = False
         self._init_layout()
@@ -465,6 +466,7 @@ class App:
             self._apply_pub_cfg(p.pub)
         if getattr(self, "corrector", None) is not None:
             self.corrector.never = {w.lower() for w in cfg.typo_never}
+            self._typo_params()
         if hasattr(self, "layout"):
             self._init_typo()
             self._update_gate()
@@ -559,7 +561,7 @@ class App:
         if getattr(self, "shared", None) is None:
             return  # ещё в __init__: выставится, когда загрузится детектор
         layout = self._layout_mode() == "auto" and self.layout is not None and self.pair is not None and self.pair.ok
-        typo = self._typo_mode() == "auto" and getattr(self, "corrector", None) is not None
+        typo = self._typo_mode() != "off" and getattr(self, "corrector", None) is not None
         self.shared.layout_gate = (layout or typo) and not self._auto_off()
 
     def _auto_off(self) -> bool:
@@ -609,18 +611,31 @@ class App:
     def _typo_mode(self) -> str:
         return getattr(self.cfg, "typo_mode", "off")
 
+    def _typo_params(self):
+        """Пороги исправителя под режим: осторожный или обычный."""
+        mode = self._typo_mode()  # исправитель без pymorphy3 остался от обычного режима: осторожному он не годится
+        if self.corrector is not None and mode == "careful" and self.corrector.is_word is None:
+            self.corrector = None
+        if self.corrector is None or mode == "off" or (mode == "careful") == self._typo_careful:
+            return
+        self._typo_careful = mode == "careful"
+        self.corrector.p = AC.careful() if self._typo_careful else AC.Params()
+
     def _init_typo(self):
         """Исправитель опечаток строится в потоке (индекс двух правок ~12 с, потом из кэша на диске) и только при
         включённом режиме: словари берёт у детектора раскладки."""
         det = getattr(self, "layout", None)
-        if self._typo_mode() != "auto" or det is None or self.corrector is not None or self._typo_loading:
+        if self._typo_mode() == "off" or det is None or self.corrector is not None or self._typo_loading:
+            return
+        from . import morph
+        if self._typo_mode() == "careful" and not morph.available():
+            log.warning("осторожное исправление опечаток не работает: нет pymorphy3, без него задевались бы редкие формы")
             return
         self._typo_loading = True
         never = list(self.cfg.typo_never)
 
         def work():
             try:
-                from . import morph
                 is_word = morph.is_word if morph.available() else None
                 if is_word is not None:
                     is_word("тест")  # словарь pymorphy3 грузится здесь, а не на первом слове
@@ -635,7 +650,8 @@ class App:
         threading.Thread(target=work, daemon=True, name="typo-load").start()
 
     def _set_corrector(self, corr):
-        self.corrector, self._typo_loading = corr, False
+        self.corrector, self._typo_loading, self._typo_careful = corr, False, False
+        self._typo_params()
         corr.extra = self._typo_known
         corr.context_cands = self._typo_likely
         corr.other = self._other_keys
@@ -648,6 +664,12 @@ class App:
         det = getattr(self, "layout", None)
         return det.keys.convert(w, not CYR_RE.search(w)).lower() if det is not None else ""
 
+    def _other_layout_word(self) -> bool:
+        """Детектор раскладки узнал в последнем слове другую раскладку: на плашке будет ⇄, буквы менять нельзя."""
+        det = getattr(self, "layout", None)
+        text = self._layout_text() if det is not None else ""
+        return bool(text and det.detect(text))
+
     def _typo_likely(self, ctx: list[str]) -> list[str]:
         """Вероятные следующие слова по двум предыдущим (кандидаты исправителю, Params.ctx_cands)."""
         if not ctx:
@@ -658,7 +680,7 @@ class App:
 
     def _typo_suspect(self, w: str) -> bool:
         """Новое слово похоже на опечатку: исправитель без контекста заменил бы его (тогда испытательный срок)."""
-        if self._typo_mode() != "auto" or self.corrector is None:
+        if self._typo_mode() == "off" or self.corrector is None:
             return False
         fx = self.corrector.correct(w, [], start=True)
         return bool(fx and fx.word)
@@ -675,7 +697,7 @@ class App:
 
     def _typo_auto(self, ch: str):
         """Слово закрыто разделителем и это опечатка — исправить и взвести отмену Backspace, как у раскладки."""
-        if (self._typo_mode() != "auto" or self.corrector is None or self._auto_off() or self.password
+        if (self._typo_mode() == "off" or self.corrector is None or self._auto_off() or self.password
                 or not (ch.isspace() or ch in GATE_DELIMS) or self.undo is not None):
             return  # undo взведён — это слово только что исправила раскладка
         if self.pending_reload:
@@ -691,10 +713,14 @@ class App:
             got, glued = AC.glued_word(self.buf[:-1]), True
         if got is None:
             return
+        if glued and self._typo_mode() == "careful" and self.buf[-2 - len(got[0])] in ".:":
+            return  # после точки и двоеточия бывают адреса и сокращения
         word, ctx, start = got
         if self._end() - 1 - len(word) < getattr(self, "layout_floor", 0):
             return  # отменённое не трогаем
         fx = self.corrector.correct(word, ctx, start)
+        if self._typo_mode() == "careful" and fx is not None and fx.word and self._other_layout_word():
+            fx = dc_replace(fx, word="")
         dev = getattr(self.cfg, "typo_dev_log", False)
         if glued:
             fx = self._glue_fix(word, fx)
@@ -803,8 +829,8 @@ class App:
     def _phrase_auto(self, ch: str, word: str, fx, t0: float) -> bool:
         """Предложение закрыто знаком: выбрать слова заново с учётом соседей справа (phrase.rescore) и заменить
         хвост одной вставкой вместе с исправлением последнего слова. False — менять нечего."""
-        if not getattr(self.cfg, "typo_phrase", False):
-            return False
+        if not getattr(self.cfg, "typo_phrase", False) or self._typo_mode() != "auto":
+            return False  # замена настоящих слов по соседям осторожному режиму не подходит
         text = self.buf[:-1]
         spans = phrase.tokens(text)
         if len(spans) < 2 or spans[-1][1] != len(text) or text[spans[-1][0]:] != word:
@@ -1210,7 +1236,7 @@ class App:
         Отменить нельзя (сообщение сразу уходит), поэтому строже, чем на пробеле: перевес над вторым кандидатом не
         меньше Params.enter_gap, слова с большой буквы посреди предложения и уже отменённые не трогаются, в терминале
         только кириллица (латиница там чаще команда)."""
-        if self._typo_mode() != "auto" or self.corrector is None or self._auto_off() or self.password:
+        if self._typo_mode() == "off" or self.corrector is None or self._auto_off() or self.password:
             return
         if self.pending_reload:
             self._sync_field()
