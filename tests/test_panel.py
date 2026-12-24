@@ -355,6 +355,8 @@ class ApiTest(PanelBase):
         self.assertTrue(self.req("GET", "/api/status")[1]["exe_blocked"])
         js = self.req("POST", "/api/blacklist/exe", {"exe": "notepad.exe", "on": False})[1]
         self.assertEqual((js["blacklist"], self.app.blocked), (["a.exe"], False))
+        js = self.req("POST", "/api/blacklist/exe", {"exe": "Notepad.exe.old", "on": True})[1]  # обновляется на ходу
+        self.assertEqual(js["blacklist"], ["a.exe", "notepad.exe"])
         self.assertEqual(self.req("POST", "/api/blacklist/exe", {"exe": "x.exe"})[0], 400)
         self.assertEqual(self.req("POST", "/api/blacklist/exe", {"exe": "a/b", "on": True})[0], 400)
 

@@ -16,6 +16,7 @@ import time
 import traceback
 from dataclasses import dataclass
 
+from .config import base_exe
 from .layout import KeyMap
 
 log = logging.getLogger(__name__)
@@ -143,7 +144,7 @@ def process_name(hwnd) -> str:
         buf = ctypes.create_unicode_buffer(1024)
         n = wt.DWORD(1024)
         if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
-            return buf.value.rsplit("\\", 1)[-1].lower()
+            return base_exe(buf.value.rsplit("\\", 1)[-1])
         return ""
     finally:
         kernel32.CloseHandle(h)

@@ -314,7 +314,7 @@ def set_blacklist(app, names) -> list[str]:
     for n in names:
         if not isinstance(n, str):
             raise PanelError("blacklist: только строки")
-        n = n.strip().lower()
+        n = C.base_exe(n)
         if not n:
             continue
         if len(n) > 100 or any(c in n for c in '\\/:*?"<>|\r\n'):
@@ -334,7 +334,7 @@ def block_exe(app, exe, on) -> list[str]:
     """Добавить программу в чёрный список или убрать из него. ГЛАВНЫЙ ПОТОК."""
     if not isinstance(exe, str) or not exe.strip() or not isinstance(on, bool):
         raise PanelError("нужны exe и on: true/false")
-    exe = exe.strip().lower()
+    exe = C.base_exe(exe)
     bl = [x for x in app.cfg.blacklist if x != exe]
     return set_blacklist(app, bl + [exe] if on else bl)
 
@@ -920,10 +920,14 @@ class PanelServer:
         cfg_bl, nc = call_main(app, lambda: (list(app.cfg.blacklist), app.stats.no_caret_apps(30)))
         shown: dict[str, int] = {}
         for r in self.usage_rows(30):
-            a = (r.get("app") or "").lower()
+            a = C.base_exe(r.get("app") or "")
             if a:
                 shown[a] = shown.get(a, 0) + 1
-        names = set(shown) | {k.lower() for k in nc}
+        no_caret: dict[str, int] = {}
+        for k, v in nc.items():
+            no_caret[C.base_exe(k)] = no_caret.get(C.base_exe(k), 0) + v
+        nc = no_caret
+        names = set(shown) | set(nc)
         recent = [{"exe": n, "shown": shown.get(n, 0), "no_caret": nc.get(n, 0), "blocked": n in cfg_bl}
                   for n in names]
         recent.sort(key=lambda r: (-r["shown"], -r["no_caret"], r["exe"]))

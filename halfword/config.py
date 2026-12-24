@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import re
 from dataclasses import dataclass, field, fields, asdict
 from pathlib import Path
 
@@ -95,6 +96,15 @@ TYPO_INDEX_FILE = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".half
 LAYOUT_HOTKEYS = ("pause", "scroll_lock", "double_shift", "none")
 CHOICES = {"layout_mode": LAYOUT_MODES, "typo_mode": TYPO_MODES, "layout_hotkey": LAYOUT_HOTKEYS}
 LOWER = ("blacklist", "layout_auto_off", "layout_never", "typo_never")  # сравниваются в нижнем регистре
+RENAMED_EXE_RE = re.compile(r"^(.+?\.exe)(?!.*\.exe$)[.~_-].*$")
+
+
+def base_exe(name: str) -> str:
+    """Имя программы в нижнем регистре. Обновляясь на ходу, программа переименовывает свой запущенный файл
+    («app.exe.old»), и до перезапуска Windows отдаёт это имя: чёрный список и правила программ её бы не узнали."""
+    return RENAMED_EXE_RE.sub(r"\1", name.strip().lower())
+
+
 YES_NO = {"true": True, "yes": True, "да": True, "1": True, "false": False, "no": False, "нет": False, "0": False}
 
 
@@ -130,6 +140,8 @@ def _value(key: str, kind: str, v):
         v = [v.strip()]  # одно имя без скобок; несколько через запятую не угадываем
     if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
         raise ValueError(key)
+    if key == "blacklist":
+        return list(dict.fromkeys(map(base_exe, v)))
     return [x.lower() for x in v] if key in LOWER else v
 
 
