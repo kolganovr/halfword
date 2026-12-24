@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 import webbrowser
 from collections import deque
 from dataclasses import replace as dc_replace
@@ -50,6 +51,7 @@ def _word_ch(c: str) -> bool:
     return bool(_WORD_CH_RE.fullmatch(c))
 SHOW_DELAY_MS = 20     # потом уточняем позицию, когда приложение передвинет каретку
 SAVE_EVERY_S = 120
+ERROR_LOG_S = 60       # одну и ту же ошибку главного цикла писать в лог не чаще
 BUF_MAX = 2000
 SYNC_CHARS = 64        # сколько текста поля сверять с концом буфера после нажатия
 # темп вставки по программам: (пауза после каждого Backspace, пауза после стирания, пауза между буквами), с.
@@ -1517,7 +1519,26 @@ class App:
         self._poll()
 
     def _poll(self):
+        """Круг главного цикла. Следующий ставим и после ошибки: иначе программа висела бы до перезапуска (T-168)."""
         self._poll_job = None
+        try:
+            self._poll_round()
+        except Exception as e:  # noqa: BLE001
+            self._log_error("круг главного цикла прервался", e)
+        finally:
+            self._poll_job = self.root.after(self._poll_ms, self._poll)
+
+    def _log_error(self, what: str, e: Exception):
+        """Ошибка и место в коде. Текст пишем только у ошибок диска: в остальных бывает набранное слово."""
+        seen, now = self.__dict__.setdefault("_errors_at", {}), time.monotonic()
+        key = (what, type(e))
+        if key in seen and now - seen[key] < ERROR_LOG_S:
+            return
+        seen[key] = now
+        log.error("%s: %s%s\n%s", what, type(e).__name__, f": {e}" if isinstance(e, OSError) else "",
+                  "".join(traceback.format_tb(e.__traceback__)))
+
+    def _poll_round(self):
         changed = typed = False
         try:
             while True:
@@ -1563,7 +1584,6 @@ class App:
         if changed:
             self._activity = now
         self._poll_ms = poll_delay(now - self._activity)
-        self._poll_job = self.root.after(self._poll_ms, self._poll)
 
     def _lat_done(self, t0: float, ep):
         """T-120: от нажатия (хук) до отрисовки плашки, мс; новому показу пишем в журнал, сводка в лог (только числа)."""
@@ -1579,16 +1599,19 @@ class App:
             lat.clear()
 
     def _save(self):
-        self.predictor.user.decay(time.time())  # раз в неделю, если приложение не перезапускали
-        try:
-            if self.predictor.user.dirty:
-                self.predictor.user.save(C.USER_MODEL)
-            if self.stats.dirty:
-                self.stats.save()
-            self.usage.flush()
-        except OSError:
-            log.exception("не сохранил модель/статистику")
+        """Каждый файл отдельно и при любой ошибке, не только диска: на модель в несколько МБ может не хватить памяти.
+        Несохранённое остаётся в памяти, повтор через SAVE_EVERY_S."""
         self.last_save = time.time()
+        user, stats = self.predictor.user, self.stats
+        user.decay(time.time())  # раз в неделю, если приложение не перезапускали
+        for what, due, write in (("модель", user.dirty, lambda: user.save(C.USER_MODEL)),
+                                 ("статистику", stats.dirty, stats.save), ("журнал", True, self.usage.flush)):
+            if not due:
+                continue
+            try:
+                write()
+            except Exception as e:  # noqa: BLE001
+                self._log_error(f"не сохранил {what}", e)
 
     def _check_password(self, hwnd):
         """Поле пароля? Не удалось узнать — подсказки работают, но слова не запоминаем, пока не выясним."""
