@@ -762,7 +762,8 @@ class App:
         if not glued:
             self._typo_note(self._end() - 1 - len(word), word, fx.word)
         self._typo_apply(fix, [len(word)], learned=learned, plain=glued)
-        self.typo_last = None if glued else (word.lower(), tuple(ctx[-2:]), time.monotonic())
+        # последнее поле: где кончается исправленное, пока оно стоит на месте; None: стёрли или неизвестно
+        self.typo_last = None if glued else (word.lower(), tuple(ctx[-2:]), time.monotonic(), self._end() - 1)
         log.debug("автоисправление опечатки (%s правки)", fx.edits)
 
     def _unglue(self):
@@ -785,6 +786,8 @@ class App:
         low = word.lower()
         if last is None or last[:2] != (low, tuple(ctx[-2:])) or time.monotonic() - last[2] > RETYPE_S:
             return False
+        if last[3] is not None:
+            return False  # исправленное не стирали: это та же опечатка в другом месте, а не отказ (T-203)
         self.typo_last = None
         learned = self.learned
         fresh = learned and learned[0] == self._end() - 1 and learned[-1].lower() == low
@@ -793,10 +796,16 @@ class App:
             self.predictor.user.learn(learned[1], learned[2], low)
             self.learned = None
         trial = getattr(self.predictor.user, "confirm", None)
-        if trial is not None:
+        if trial is not None and not self.unsure:
             trial(low)
         self.undone_words = (getattr(self, "undone_words", []) + [low])[-50:]
         return True
+
+    def _typo_moved(self):
+        """Исправленное слово начали стирать или позиции в буфере сменились: повторный набор может быть отказом."""
+        last = getattr(self, "typo_last", None)
+        if last is not None:
+            self.typo_last = (*last[:3], None)
 
     def _typo_apply(self, fix, lens: list[int], learned=None, plain: bool = False):
         """Заменить хвост буфера и поля и взвести отмену. plain — отмена ничему не учит (фраза, пробел после знака)."""
@@ -1687,6 +1696,9 @@ class App:
             self.buf = self.buf[:-1]
             self.keyed = self.keyed[:-1]
             self._unlearn_if_erased()
+            last = getattr(self, "typo_last", None)
+            if last is not None and last[3] is not None and self._end() < last[3]:
+                self._typo_moved()
             if getattr(self, "erase", None) is not None:
                 self.erase[2] = min(self.erase[2], self._end())
             self.usage.bs()
@@ -1706,6 +1718,7 @@ class App:
             self.anchor = None
             self.dismissed = False
             self.erase = None
+            self.typo_last = None  # сообщение ушло или началась новая строка: повтор опечатки там не отказ
             self.keyed = ""  # набранное до Enter в новой строке поля не стоит: с ним пересверка не сходилась (T-176)
             if self.exe in TERMINAL_EXES:
                 self.sync_ok, self.sync_miss = True, 0  # новая строка ввода: сверке новая попытка
@@ -1755,6 +1768,7 @@ class App:
         """Другой текст вместо прежнего: старые ответы LLM, позиция каретки и показанные подсказки к нему не относятся."""
         self.buf_off += len(self.buf) + 1
         self.buf = text[-BUF_MAX:]
+        self._typo_moved()
         self.erase = None
         self.anchor = None
         self.hold = None

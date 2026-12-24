@@ -509,10 +509,68 @@ class AppTypoTest(unittest.TestCase):
         self.assertNotIn("напсиал", self.me.predictor.user.trial)
         self.assertGreaterEqual(self.me.predictor.user.uni.get("напсиал", 0), 1.0)
 
+    def _erase(self, n):
+        self.me.undo = None
+        for _ in range(n):
+            self.field.text = self.field.text[:-1]
+            self.me._handle("bs")
+
+    def test_same_typo_in_next_message_or_sentence_is_fixed(self):
+        """Исправленное осталось на месте, ту же опечатку сделали дальше: это не отказ от исправления."""
+        for mode in ("auto", "careful"):
+            for typo, right in (("Елси", "Если"), ("он напсиал", "он написал")):
+                with self.subTest(mode=mode, typo=typo, after="enter"):
+                    self.setUp()
+                    if mode == "careful":
+                        self.careful()
+                    self.type_(typo + " успею")
+                    self.me._handle("enter")
+                    self.field.text = ""
+                    self.type_(typo + " ")
+                    self.assertEqual(self.field.text, right + " ")
+            with self.subTest(mode=mode, after="dot"):
+                self.setUp()
+                if mode == "careful":
+                    self.careful()
+                self.type_("Елси успею. Елси ")
+                self.assertEqual(self.field.text, "Если успею. Если ")
+
+    def test_erased_and_typed_again_is_refusal_in_any_way(self):
+        with self.subTest("стёрли часть слова"):
+            self.type_("Елси ")
+            self._erase(4)
+            self.type_("лси ")
+            self.assertEqual(self.field.text, "Елси ")
+        with self.subTest("стёрли и следующее слово"):
+            self.setUp()
+            self.type_("Елси успею")
+            self._erase(len("Если успею"))
+            self.type_("Елси ")
+            self.assertEqual(self.field.text, "Елси ")
+        with self.subTest("Ctrl+Backspace"):
+            self.setUp()
+            self.type_("Елси ")
+            self.me._handle("reset", "ctrl-bs")
+            self.field.text = ""
+            self.type_("Елси ")
+            self.assertEqual(self.field.text, "Елси ")
+
+    def test_refusal_in_unknown_field_teaches_nothing(self):
+        """Не удалось узнать, пароль ли это: повторный набор исправление отменяет, но слово не учится."""
+        self.me.caret.is_password = lambda h: None
+        user = self.me.predictor.user
+        user.trial["елси"] = ["2026-01-01"]
+        self.type_("Елси ")
+        self._erase(5)
+        self.type_("Елси ")
+        self.assertEqual(self.field.text, "Елси ")
+        self.assertIn("елси", user.trial)
+        self.assertEqual(dict(user.uni), {})
+
     def test_same_typo_in_other_place_or_later_is_fixed(self):
         self.type_("он напсиал и напсиал ")
         self.assertEqual(self.field.text, "он написал и написал ")
-        self.me.typo_last = ("напсиал", ("и", "он"), self.me.typo_last[2] - A.RETYPE_S - 1)
+        self.me.typo_last = ("напсиал", ("и", "он"), self.me.typo_last[2] - A.RETYPE_S - 1, None)
         self.type_("и он напсиал ")
         self.assertTrue(self.field.text.endswith("и он написал "))
 
