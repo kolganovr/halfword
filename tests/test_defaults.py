@@ -27,6 +27,10 @@ class PredictorDefaultsTest(unittest.TestCase):
             "rr_margin": 0.05,
             "rr_t_new": 0.4,
             "rr_min_rest": 3,
+            "rr_fresh": False,        # T-199: только новая установка (C.FRESH)
+            "rr_fresh_t": 0.45,
+            "rr_fresh_step": 0.05,
+            "rr_fresh_max": 9,
             "min_conf_word": 0.41,
             "short_penalty": 0.02,
             "max_extra_words": 0,     # D-040
@@ -52,6 +56,7 @@ class ConfigDefaultsTest(unittest.TestCase):
             "lm": True,               # D-063
             "pub_fallback": False,    # включает _on_pub_ready после скачивания
             "ev_prior": 20.0,         # D-072
+            "rerank_fresh": False,    # новая установка — True (C.FRESH)
             "stem_min_conf": 0.0,     # новая установка — 0.5 (C.FRESH)
             "pub_min_conf_word": 0.6,  # D-048
             "pub_min_conf_next": 0.6,
@@ -76,10 +81,10 @@ class ConfigDefaultsTest(unittest.TestCase):
                 with mock.patch.multiple(C, DATA_DIR=d, CONFIG_FILE=d / "config.json",
                                          USER_MODEL=d / "user_model.json", BASE_MODEL=d / "base_model.pkl"):
                     c = C.Config.load()
-                    self.assertEqual((c.stem_min_conf, c.pub_fallback), (stem, pub))
+                    self.assertEqual((c.stem_min_conf, c.pub_fallback, c.rerank_fresh), (stem, pub, pub))
                     c.save()
                     again = C.Config.load()  # второй запуск: значения записаны и не меняются
-                self.assertEqual((again.stem_min_conf, again.pub_fallback), (stem, pub))
+                self.assertEqual((again.stem_min_conf, again.pub_fallback, again.rerank_fresh), (stem, pub, pub))
                 self.assertEqual("putty.exe" in again.blacklist, pub)  # терминалы сверх прежнего списка: только новым
 
     def test_stem_threshold(self):

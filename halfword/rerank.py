@@ -10,6 +10,10 @@
 
 С языковой моделью (T-122, lm.py: модуль на Rust и веса сети) к 30 признакам добавляются 4 от сети, а варианты
 оценивают другие деревья (rerank_trees_lm.py), их тоже считает модуль. Нет модуля — всё как раньше.
+
+Новая установка без своих текстов (T-199): прежние деревья учились при большой своей модели и у нового пользователя
+завышают уверенность, поэтому решают другие (rerank_trees_fresh.py, ещё 5 признаков, fresh_cols), и решают всё сами:
+показывать ли и какое слово (Predictor._fresh_pick).
 """
 from __future__ import annotations
 
@@ -54,6 +58,14 @@ class History:
                 self.cnt[old] = c
             else:
                 del self.cnt[old], self.last[old]
+
+
+def fresh_cols(p, pre: str, s) -> list[float]:
+    """5 признаков для деревьев новой установки (T-199), одинаковых у всех вариантов: сколько слов с этим началом знают
+    своя и общая модель, сколько набрано всего, длина начала, уверенность обычной логики."""
+    low = pre.lower()
+    return [math.log1p(p._user_entry(low, 0)[0]), math.log1p(p.pub._user_entry(low, 0)[0]),
+            math.log1p(p._user_entry("", 0)[0]), float(len(low)), s.confidence if s is not None else 0.0]
 
 
 def features(p, text: str, c2: str, c1: str, pre: str, ss: bool, s) -> tuple[list[str], list[list[float]]]:

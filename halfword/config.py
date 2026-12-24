@@ -24,7 +24,7 @@ PREDICTOR_KEYS = ("min_conf_word", "min_conf_next", "min_support", "short_penalt
                   "levels_off", "tri_min_conf", "ev_prior", "stem_min_conf")
 # Умолчания новой установки (нет ни config.json, ни своей модели). У тех, кто уже пользуется, остаются прежние:
 # ключа нет в их config.json, значит, берётся умолчание поля Config.
-FRESH = {"stem_min_conf": 0.5, "pub_fallback": True}
+FRESH = {"stem_min_conf": 0.5, "pub_fallback": True, "rerank_fresh": True}
 
 
 TEXTS_DIR = DATA_DIR / "texts"          # сюда можно просто положить свои .txt и .md
@@ -199,6 +199,7 @@ class Config:
     morph_bonus: float = 0.0        # T-083: согласование формы слова с левым контекстом (pymorphy3); 0 — выключено
     doc_cache: bool = False         # слова и пары из текущего поля с повышенным весом (+0.1 п.п.)
     rerank: bool = True             # T-086, D-060: решающая модель выбирает из вариантов n-грамм, общей модели и словаря
+    rerank_fresh: bool = False      # T-199: пока своих текстов нет, показом управляют деревья для новой установки (FRESH)
     lm: bool = True                 # T-122: признаки языковой модели в решающей модели (hwlm.dll и lm_t.hwl в .halfword)
     # T-091: общая модель на открытых текстах (Tatoeba и др.) подсказывает, когда своя молчит; файл — pub_model_path
     pub_fallback: bool = False

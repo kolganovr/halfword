@@ -40,6 +40,8 @@ class ReadmeTest(unittest.TestCase):
             ("по 30 числам", RR.NF, 30),
             ("вариант с вероятностью от 0.4, когда дописать нужно хотя бы 3 буквы", (p.rr_t_new, p.rr_min_rest), (0.4, 3)),
             ("другое вероятнее от 0.4 и выше показанного на 0.05", (p.rr_t_rep, p.rr_margin), (0.4, 0.05)),
+            ("от 0.45, если дописать 3 буквы, и на 0.05 меньше за каждую следующую букву (до\n   9 букв)",
+             (p.rr_fresh_t, p.rr_min_rest, p.rr_fresh_step, p.rr_fresh_max), (0.45, 3, 0.05, 9)),
             ("добавляет решающей модели 4 признака", L.NCOL, 4),
             ("`lm_t.hwl`", L.WEIGHTS.name, "lm_t.hwl"),
             ("`pub_model_s.hwc`", C.PUB_SMALL.name, "pub_model_s.hwc"),
