@@ -16,6 +16,7 @@ from halfword import evaluate_autocorrect as EA
 from halfword import noise
 from halfword import typo
 from halfword import winhook as W
+from halfword.layout import LayoutDetector
 from halfword.model import TRIAL_WEIGHT, BaseModel, Predictor, UserModel
 from tests.test_app_usage import make_app, test_cfg
 
@@ -105,6 +106,39 @@ class LeaveAloneTest(unittest.TestCase):
         fx = c.correct("прыиыет", [])
         self.assertFalse(fx and fx.word)
         self.assertEqual(corrector().correct("прыиыет", []).word, "привет")
+
+
+class CarefulTest(unittest.TestCase):
+    """Осторожный режим: явная опечатка исправляется, имена, латиница, редкие формы и неясное остаются."""
+
+    def fix(self, word, ctx=(), start=None, is_word=None):
+        c = corrector()
+        with mock.patch.object(c, "p", AC.careful()), mock.patch.object(c, "is_word", is_word):
+            fx = c.correct(word, list(ctx), start)
+        return fx.word if fx and fx.word else None
+
+    def test_clear_typos_fixed(self):
+        for bad, ctx, good in (("напсиал", ["он"], "написал"), ("спасибл", [], "спасибо"), ("сегоддня", ["я"], "сегодня"),
+                               ("Сегоддня", [], "Сегодня")):
+            with self.subTest(bad):
+                self.assertEqual(self.fix(bad, ctx), good)
+
+    def test_left_alone(self):
+        for why, bad, ctx in (("имя в середине", "Напсиал", ["он"]), ("латиница", "compter", ["my"]),
+                              ("короткое", "нп", ["он", "был"]), ("неясно, какое слово", "учть", ["надо"])):
+            with self.subTest(why):
+                self.assertIsNone(self.fix(bad, ctx))
+        self.assertEqual(corrector().correct("compter", ["my"]).word, "computer")  # обычный режим прежний
+
+    def test_rare_form_from_morph_dictionary(self):
+        self.assertIsNone(self.fix("напсиал", ["он"], is_word=lambda w: w == "напсиал"))
+
+    def test_sentence_start_needs_more(self):
+        fx = corrector().correct("Напсиал", [], True)
+        with mock.patch.object(corrector(), "p", AC.careful()) as p:
+            p.start_margin = fx.score + 1
+            self.assertEqual(corrector().correct("Напсиал", [], True).word, "")
+            self.assertEqual(corrector().correct("напсиал", [], True).word, "написал")
 
 
 class HelpersTest(unittest.TestCase):
@@ -291,6 +325,71 @@ class AppTypoTest(unittest.TestCase):
         self.me.cfg.typo_mode = "off"
         self.type_("напсиал ")
         self.assertTrue(self.field.text.endswith("напсиал "))
+
+    def careful(self):
+        """Режим переключён в настройках: пороги исправителя меняются на ходу."""
+        c = self.me.corrector
+        self.addCleanup(setattr, c, "p", c.p)
+        self.addCleanup(setattr, c, "is_word", c.is_word)
+        c.is_word = lambda w: False  # морфословарь есть, но этих слов не знает
+        self.me.cfg.typo_mode = "careful"
+        self.me._typo_params()
+
+    def test_careful_mode_fixes_clear_typo_with_undo(self):
+        self.careful()
+        self.type_("он напсиал ")
+        self.assertEqual(self.field.text, "он написал ")
+        self.me._handle("layout_undo")
+        self.me._handle("layout_undo")
+        self.assertEqual(self.field.text, "он напсиал")
+
+    def test_careful_mode_leaves_names_and_latin(self):
+        self.careful()
+        self.type_("он Напсиал compter ")
+        self.assertEqual(self.field.text, "он Напсиал compter ")
+        self.assertFalse(self.me.shared.undo_armed)
+
+    def test_careful_leaves_word_typed_in_other_layout(self):
+        """«вкшму» это «drive» на русской раскладке: на плашке ⇄, на «вашему» слово не меняется."""
+        self.careful()
+        self.me.cfg.layout_mode = "suggest"
+        self.assertEqual(self.me.corrector.correct("вкшму", ["надо"]).word, "вашему")
+        self.me.layout = LayoutDetector(*typo.default_lexicons())
+        self.type_("надо вкшму ")
+        self.assertEqual(self.field.text, "надо вкшму ")
+
+    def test_careful_missing_space_only_after_comma(self):
+        self.careful()
+        self.type_("вот дом,письмо ")
+        self.assertEqual(self.field.text, "вот дом, письмо ")
+        self.type_("и дом.письмо ")
+        self.assertTrue(self.field.text.endswith("и дом.письмо "))
+
+    def test_careful_ignores_phrase_setting(self):
+        self.careful()
+        self.me.cfg.typo_phrase = True
+        with mock.patch.object(A.phrase, "rescore", side_effect=AssertionError):
+            self.type_("он написал письмо. ")
+
+    def test_careful_needs_morph_dictionary(self):
+        """Без pymorphy3 осторожный режим молчит: редкие формы отличить от опечаток нечем."""
+        self.careful()
+        self.me.corrector.is_word = None
+        self.me._typo_params()
+        self.assertIsNone(self.me.corrector)
+        self.me.layout, self.me._typo_loading = SimpleNamespace(), False
+        with mock.patch("halfword.morph.available", return_value=False), self.assertLogs(A.log, "WARNING"):
+            self.me._init_typo()
+        self.assertFalse(self.me._typo_loading)
+        self.type_("он напсиал ")
+        self.assertEqual(self.field.text, "он напсиал ")
+
+    def test_mode_switch_changes_thresholds(self):
+        self.careful()
+        self.assertEqual(self.me.corrector.p, AC.careful())
+        self.me.cfg.typo_mode = "auto"
+        self.me._typo_params()
+        self.assertEqual(self.me.corrector.p, AC.Params())
 
     def test_notepad_insert_paced(self):
         """Блокнот: Backspace стирания с паузами и пауза перед вставкой, буквы с паузой 15 мс (иначе WinUI путает

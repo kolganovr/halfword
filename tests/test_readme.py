@@ -6,7 +6,7 @@ import re
 import unittest
 from pathlib import Path
 
-from halfword import config as C, lm as L, model as M, rerank as RR, updater as U
+from halfword import autocorrect as AC, config as C, lm as L, model as M, rerank as RR, updater as U
 
 ROOT = Path(__file__).resolve().parents[1]
 README = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -40,6 +40,8 @@ class ReadmeTest(unittest.TestCase):
             ("по 30 числам", RR.NF, 30),
             ("вариант с вероятностью от 0.4, когда дописать нужно хотя бы 3 буквы", (p.rr_t_new, p.rr_min_rest), (0.4, 3)),
             ("другое вероятнее от 0.4 и выше показанного на 0.05", (p.rr_t_rep, p.rr_margin), (0.4, 0.05)),
+            ("от 0.45, если дописать 3 буквы, и на 0.05 меньше за каждую следующую букву (до\n   9 букв)",
+             (p.rr_fresh_t, p.rr_min_rest, p.rr_fresh_step, p.rr_fresh_max), (0.45, 3, 0.05, 9)),
             ("добавляет решающей модели 4 признака", L.NCOL, 4),
             ("`lm_t.hwl`", L.WEIGHTS.name, "lm_t.hwl"),
             ("`pub_model_s.hwc`", C.PUB_SMALL.name, "pub_model_s.hwc"),
@@ -52,7 +54,10 @@ class ReadmeTest(unittest.TestCase):
             ("короче 3 символов не показываем", cfg.min_insert_chars, 3),
             ("меньше 180 мс) — только от 4 символов", (cfg.fast_typing_ms, cfg.fast_min_insert), (180, 4)),
             ("`max_extra_words`, по умолчанию 0", cfg.max_extra_words, 0),
-            ("По умолчанию исправление опечаток выключено", cfg.typo_mode, "off"),
+            ("**только явные опечатки** (`careful`, в новой установке)", C.FRESH["typo_mode"], "careful"),
+            ("Так остаётся у тех, кто обновился с прежней версии", cfg.typo_mode, "off"),
+            ("перевес исправления не меньше 3, перевес над вторым кандидатом не меньше 2.5",
+             (AC.careful().margin, AC.careful().ambiguity), (3.0, 2.5)),
             ("новая версия ставится\nтолько по нажатию", cfg.auto_update, False),
         ]
         for text, code, said in facts:

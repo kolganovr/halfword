@@ -509,6 +509,11 @@ class Predictor:
         self.rr_margin = 0.05   # ... и на столько выше показанного
         self.rr_t_new = 0.4     # показать, когда обычная логика молчит
         self.rr_min_rest = 3    # ... если дописать не меньше стольких букв
+        # T-199: новая установка, своих текстов нет — показом управляют деревья для новичка (_fresh_pick)
+        self.rr_fresh = False
+        self.rr_fresh_t = 0.45      # показать вариант с вероятностью от стольких, если дописать rr_min_rest буквы
+        self.rr_fresh_step = 0.05   # ... и на столько меньше за каждую следующую букву
+        self.rr_fresh_max = 9       # ... до стольких букв: дальше порог не снижается
         self.rr_hist = RR.History()
         self._last_dist = None
         self._uni_top("")  # прогрев: самый дорогой запрос
@@ -862,7 +867,8 @@ class Predictor:
         if s is None and lex and not self.lex_before_pub:
             s = self._lex(prefix, sent_start)
         if self.rerank is not None and text.strip() and (s is None or (s.level in RR.LEVELS and not s.replace)):
-            s = self._rerank_pick(text, c2, c1, prefix, sent_start, s)
+            pick = self._fresh_pick if self._fresh_on() else self._rerank_pick
+            s = pick(text, c2, c1, prefix, sent_start, s)
         return s
 
     # --- решающая модель (T-086, D-060) ---
@@ -912,6 +918,29 @@ class Predictor:
             return None
         word = match_case(self.surface(words[j]), prefix, sent_start)
         return Suggestion(insert=word[len(prefix):], word=word, confidence=pj, level="rr", whole_word=True)
+
+    def _fresh_on(self) -> bool:
+        """Деревья новой установки учились при пустой модели своих текстов и вместе с общей: без этого не их случай."""
+        return self.rr_fresh and self.lm is not None and self.pub is not None and not self.base.uni
+
+    def _fresh_pick(self, text: str, c2: str, c1: str, prefix: str, sent_start: bool,
+                    s: Suggestion | None) -> Suggestion | None:
+        """T-199: обычная логика только предлагает варианты, а показ решает вероятность самого вероятного. Порог тем
+        ниже, чем длиннее вставка: длинную выгодно предложить и при меньшей уверенности."""
+        words, X = RR.features(self, text, c2, c1, prefix, sent_start, s)
+        if not words:
+            return None
+        more = RR.fresh_cols(self, prefix, s)
+        sc = self.lm.fresh_score([x + more for x in X])
+        j = max(range(len(sc)), key=sc.__getitem__)
+        p = 1.0 / (1.0 + math.exp(-sc[j]))
+        rest = len(words[j]) - len(prefix)
+        if rest < self.rr_min_rest:
+            return None
+        if p < self.rr_fresh_t - self.rr_fresh_step * (min(rest, self.rr_fresh_max) - self.rr_min_rest):
+            return None
+        word = match_case(self.surface(words[j]), prefix, sent_start)
+        return Suggestion(insert=word[len(prefix):], word=word, confidence=p, level="rr", whole_word=True)
 
     def _lex(self, prefix: str, sent_start: bool) -> Suggestion | None:
         """Дописать слово по частотному словарю языка: запасной уровень, когда все модели молчат."""

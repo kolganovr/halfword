@@ -686,6 +686,9 @@ class LayoutPanelTest(PanelBase):
     def test_typo_mode_setting(self):
         spec = panel.SETTINGS_BY_KEY["typo_mode"]
         self.assertEqual(spec["choices"], list(C.TYPO_MODES))
+        self.assertEqual(set(spec["names"]), set(C.TYPO_MODES))
+        r = self.req("POST", "/api/settings", {"changes": {"typo_mode": "careful"}})[1]
+        self.assertEqual(r["applied"], {"typo_mode": "careful"})
         r = self.req("POST", "/api/settings", {"changes": {"typo_mode": "auto"}})[1]
         self.assertEqual(r["applied"], {"typo_mode": "auto"})
         self.assertEqual(self.app.cfg.typo_mode, "auto")
