@@ -80,6 +80,7 @@ class AppFixesTest(unittest.TestCase):
         self.me = make_app(Path(self.tmp.name))
         self.me.cfg.context_read_chars = 1500
         self.me._handle("char", "x")  # фиксирует активное окно
+        self.me.exe = "notepad.exe"   # а не то, что открыто на машине: в терминале сверка с полем другая
         self.me._reset_buf()
         self.me.pending_reload = False
 
