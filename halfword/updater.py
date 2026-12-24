@@ -34,6 +34,7 @@ REPO = Path(__file__).resolve().parents[1]
 REMOTE_URL = "https://github.com/kolganovr/halfword.git"
 STATE_FILE = C.DATA_DIR / "update.json"
 NO_WINDOW = 0x08000000           # CREATE_NO_WINDOW
+MORPH = "pymorphy3>=2.0"         # то же, что в install.bat
 DETACHED = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
 IDLE_BEFORE_RESTART_S = 120      # автообновление ждёт, пока столько не печатали
 NET_RETRY_S = 600                # модель не скачалась из-за связи — снова через 10 минут
@@ -77,6 +78,19 @@ def venv_python(windowed: bool = False) -> str:
     name = "pythonw.exe" if windowed else "python.exe"
     cand = exe.with_name(name)
     return str(cand if cand.exists() else exe)
+
+
+def pip_install(*args: str, cwd: Path = REPO):
+    """pip install в окружение программы; не вышло — UpdateError с последней строкой pip."""
+    try:
+        r = subprocess.run([venv_python(), "-m", "pip", "install", "--disable-pip-version-check", "-q", *args],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900,
+                           cwd=cwd, creationflags=NO_WINDOW)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise UpdateError(f"не поставились библиотеки: {e}") from e
+    if r.returncode:
+        tail = (r.stderr or r.stdout).strip().splitlines()
+        raise UpdateError("не поставились библиотеки: " + (tail[-1] if tail else f"код {r.returncode}"))
 
 
 class Git:
@@ -219,12 +233,14 @@ class Updater:
         if not self.pip or now is None or now == req_before:
             return
         log.info("requirements.txt изменился — ставлю библиотеки")
-        r = subprocess.run([venv_python(), "-m", "pip", "install", "--disable-pip-version-check", "-q", "-r", str(req)],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900,
-                           cwd=self.repo, creationflags=NO_WINDOW)
-        if r.returncode:
-            tail = (r.stderr or r.stdout).strip().splitlines()
-            raise UpdateError("не поставились библиотеки: " + (tail[-1] if tail else f"код {r.returncode}"))
+        pip_install("-r", str(req), cwd=self.repo)
+
+    def install_morph(self):
+        """pymorphy3 для режима «только явные опечатки»: обычно его ставит install.bat, но обновлялись мимо него."""
+        if not self.pip:
+            raise UpdateError("установка библиотек выключена")
+        log.info("ставлю %s", MORPH)
+        pip_install(MORPH)
 
     def _smoke(self):
         if not self.smoke:

@@ -37,6 +37,15 @@ def available() -> bool:
     return _OK
 
 
+def refresh():
+    """Модуль поставили, пока программа работает: забыть, что его не было."""
+    global _OK
+    importlib.invalidate_caches()
+    _OK = None
+    parses.cache_clear()
+    is_word.cache_clear()
+
+
 def _ma():
     global _MA
     if _MA is None:

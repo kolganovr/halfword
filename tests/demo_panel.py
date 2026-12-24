@@ -1,12 +1,13 @@
 """Демо-стенд веб-панели на синтетике: временная папка данных, выдуманный журнал и статистика.
 
-    python -X utf8 tests/demo_panel.py [порт] [--empty] [--no-layout | --no-pair]
+    python -X utf8 tests/demo_panel.py [порт] [--empty] [--no-layout | --no-pair] [--no-morph]
 
 Печатает ссылку с токеном. Нужен для ревью и скриншотов панели без запуска Halfword и без личных данных.
 --empty — первый запуск: пустая статистика и журнал.
 --update — есть новая версия (плашка «Обновить» на главной), --update-auto — то же при автообновлении.
 --no-layout — словари раскладки «ещё грузятся» (детектора нет), --no-pair — в Windows нет пары раскладок:
 так видна строка о том, что исправление раскладки не работает.
+--no-morph — выбран режим «только явные опечатки», а модуль форм слов не поставился: причина и кнопка «Повторить».
 """
 import json
 import os
@@ -157,6 +158,8 @@ def make_app(empty: bool):
             __import__("threading").Thread(target=work, daemon=True).start()
     me._install_llm = install
     add_updater(me)
+    if "--no-morph" in sys.argv:
+        add_no_morph(me)
     try:
         from halfword.trainer import Trainer
         me.trainer = Trainer(lambda ev: None)
@@ -164,6 +167,22 @@ def make_app(empty: bool):
     except Exception:  # noqa: BLE001
         pass
     return me
+
+
+def add_no_morph(me):
+    """Модуль форм слов не поставился; «Повторить» ставит его за 2 секунды, без сети."""
+    me.cfg.typo_mode = "careful"
+    st = {"v": "failed"}
+    me.typo_status, me._morph_error = lambda: st["v"], "нет связи с pypi.org"
+
+    def done():
+        st["v"] = "on"
+
+    def install():
+        st["v"], me._morph_error = "installing", ""
+        __import__("threading").Timer(2, lambda: me.cmds.put(done)).start()
+        return True
+    me._install_morph = install
 
 
 def add_updater(me):

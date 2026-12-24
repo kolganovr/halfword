@@ -1,7 +1,9 @@
 """Автоисправление опечаток: исправитель по типам опечаток, что он не трогает, автозамена на разделителе в App
 с отменой Backspace и испытательный срок новых слов в UserModel. Слова выдуманные или общеупотребительные."""
+import copy
 import difflib
 import json
+import queue
 import tempfile
 import threading
 import unittest
@@ -409,6 +411,72 @@ class AppTypoTest(unittest.TestCase):
         self.assertFalse(self.me._typo_loading)
         self.type_("он напсиал ")
         self.assertEqual(self.field.text, "он напсиал ")
+
+    def no_morph(self, install):
+        """Осторожный режим в окружении без pymorphy3; install — что делает установка (вместо pip)."""
+        self.careful()
+        self.me.corrector.is_word = None
+        self.me._typo_params()
+        keys = SimpleNamespace(convert=lambda w, to_en: w)
+        self.me.layout, self.me._typo_loading = SimpleNamespace(
+            ru=None, en=None, keys=keys, detect=lambda text: None), False
+        self.me.pair = SimpleNamespace(ok=True)
+        self.me.cmds = queue.Queue()
+        self.there = False
+        self.calls = 0
+
+        def build(*a, **kw):  # своя копия: общий исправитель тестов не трогаем
+            c = copy.copy(corrector())
+            idx = c.index()
+            c.is_word, c.index = kw["is_word"], lambda *a: idx
+            return c
+
+        def run():
+            self.calls += 1
+            install()
+        self.me.updater = SimpleNamespace(install_morph=run)
+        for p in (mock.patch("halfword.morph.available", lambda: self.there), mock.patch("halfword.morph.refresh", lambda: None),
+                  mock.patch("halfword.morph.is_word", lambda w: False),
+                  mock.patch.object(AC, "Corrector", build)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_missing_morph_is_installed_and_mode_starts_working(self):
+        """Обновившийся человек выбрал осторожный режим: модуль ставится сам, исправление включается без перезапуска."""
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.no_morph(lambda: (gate.wait(5), setattr(self, "there", True)))
+        self.assertEqual(self.me.typo_status(), "no_module")
+        self.me._init_typo()
+        self.assertEqual(self.me.typo_status(), "installing")
+        self.assertFalse(self.me._install_morph())  # второй раз параллельно не ставится
+        gate.set()
+        self.me.cmds.get(timeout=5)()
+        self.assertEqual(self.me.typo_status(), "loading")
+        self.me.cmds.get(timeout=5)()
+        self.assertEqual((self.me.typo_status(), self.calls), ("on", 1))
+        self.type_("он напсиал ")
+        self.assertEqual(self.field.text, "он написал ")
+
+    def test_failed_install_is_shown_and_not_repeated_by_itself(self):
+        def fail():
+            raise A.U.UpdateError("нет сети")
+        self.no_morph(fail)
+        self.me._init_typo()
+        self.me.cmds.get(timeout=5)()
+        self.assertEqual((self.me.typo_status(), self.me._morph_error), ("failed", "нет сети"))
+        self.me._init_typo()  # сохранили любую настройку: сам больше не пробует
+        self.assertEqual(self.calls, 1)
+        self.assertTrue(self.me._install_morph())  # кнопка в панели
+        self.me.cmds.get(timeout=5)()
+        self.assertEqual(self.calls, 2)
+
+    def test_module_is_not_installed_for_other_modes(self):
+        self.no_morph(lambda: None)
+        for mode in ("off", "auto"):
+            self.me.cfg.typo_mode = mode
+            self.me._init_typo()
+        self.assertEqual(self.calls, 0)
 
     def test_mode_switch_changes_thresholds(self):
         self.careful()

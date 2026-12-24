@@ -406,6 +406,13 @@ def layout_never_edit(app, body: dict) -> list[str]:
     return sorted(cur)
 
 
+def typo_state(app) -> dict:
+    """Режим исправления опечаток и работает ли он: state как у App.typo_status, error — почему не встал модуль."""
+    fn = getattr(app, "typo_status", None)
+    return {"mode": getattr(app.cfg, "typo_mode", "off"), "state": fn() if fn else None,
+            "error": (getattr(app, "_morph_error", "") or None) if fn else None}
+
+
 def layout_state(app) -> dict:
     """Что с исправлением раскладки: {"mode", "text", "ok"}. ok=False — включено, но не работает (нет раскладок, словари грузятся)."""
     mode = getattr(app.cfg, "layout_mode", "off")
@@ -704,6 +711,7 @@ def build_status(app) -> dict:
           "exe_no_caret": app.stats.no_caret_apps(1).get(exe, 0) if exe else 0,
           "today": {k: t[k] for k in ("shown", "accepted", "saved")}}
     st["layout"] = layout_state(app)
+    st["typo"] = typo_state(app)
     st["version"] = version.status()
     up = getattr(app, "updater", None)
     if up is not None:
@@ -844,7 +852,7 @@ class PanelServer:
         if path == "/api/typo":
             from . import usage
             rows = self.usage_rows(30)
-            return {"mode": getattr(app.cfg, "typo_mode", "off"), "periods": typo_periods(rows),
+            return {**call_main(app, lambda: typo_state(app)), "periods": typo_periods(rows),
                     "daily": usage.typo_daily(rows, 30)}
         if path == "/api/dict":
             prefix = q.get("prefix", "")
@@ -895,6 +903,13 @@ class PanelServer:
                 if not hasattr(app, "_install_llm"):
                     raise PanelError("установка ИИ-модели недоступна в этой сборке", 501)
                 app._install_llm()  # сам ничего не делает, если модель уже есть или качается
+                return build_status(app)
+            return call_main(app, f)
+        if path == "/api/typo/install":
+            def f():
+                if not hasattr(app, "_install_morph"):
+                    raise PanelError("установка модуля недоступна в этой сборке", 501)
+                app._install_morph()  # сам ничего не делает, если модуль уже есть или ставится
                 return build_status(app)
             return call_main(app, f)
         if path in ("/api/update/check", "/api/update/apply"):

@@ -683,6 +683,18 @@ class LayoutPanelTest(PanelBase):
         walk(js)
         self.assertTrue({s for s in strs if not s[:4].isdigit()} <= allowed, strs)
 
+    def test_typo_state_is_real_not_configured(self):
+        """Режим включён, а модуля нет: панель говорит об этом, а кнопка запускает установку."""
+        self.app.cfg.typo_mode = "careful"
+        self.app.typo_status, self.app._morph_error = lambda: "failed", "нет сети"
+        self.app._install_morph = lambda: self.app.calls.append("install")
+        want = {"mode": "careful", "state": "failed", "error": "нет сети"}
+        self.assertEqual(self.req("GET", "/api/status")[1]["typo"], want)
+        got = self.req("GET", "/api/typo")[1]
+        self.assertEqual({k: got.get(k) for k in want}, want)
+        self.assertEqual(self.req("POST", "/api/typo/install", {})[0], 200)
+        self.assertIn("install", self.app.calls)
+
     def test_typo_mode_setting(self):
         spec = panel.SETTINGS_BY_KEY["typo_mode"]
         self.assertEqual(spec["choices"], list(C.TYPO_MODES))

@@ -357,6 +357,8 @@ class App:
     updater = None         # U.Updater (T-088)
     _update_at = 0.0
     _update_told = None
+    _morph_busy = False    # ставится pymorphy3 для режима «только явные опечатки»
+    _morph_error = ""      # почему он не поставился; пусто — не пробовали или всё хорошо
 
     def __init__(self):
         self.cfg = C.Config.load(repair=True)
@@ -633,6 +635,8 @@ class App:
         from . import morph
         if self._typo_mode() == "careful" and not morph.available():
             log.warning("осторожное исправление опечаток не работает: нет pymorphy3, без него задевались бы редкие формы")
+            if not self._morph_error:
+                self._install_morph()  # сами, как и модели, — один раз за запуск, дальше кнопкой в панели
             return
         self._typo_loading = True
         never = list(self.cfg.typo_never)
@@ -651,6 +655,50 @@ class App:
             self.cmds.put(lambda: self._set_corrector(corr))
 
         threading.Thread(target=work, daemon=True, name="typo-load").start()
+
+    def _install_morph(self) -> bool:
+        """Поставить pymorphy3 в фоне. False — уже ставится, уже стоит или ставить нечем."""
+        from . import morph
+        if self.updater is None or self._morph_busy or morph.available():
+            return False
+        self._morph_busy, self._morph_error = True, ""
+
+        def work():
+            try:
+                self.updater.install_morph()
+                morph.refresh()
+                err = "" if morph.available() else "модуль поставлен, но не находится"
+            except U.UpdateError as e:
+                err = str(e)
+            except Exception as e:  # noqa: BLE001 — иначе панель навсегда осталась бы с «ставится»
+                log.exception("установка pymorphy3")
+                err = str(e) or type(e).__name__
+            self.cmds.put(lambda: self._on_morph(err))
+
+        threading.Thread(target=work, daemon=True, name="morph-install").start()
+        return True
+
+    def _on_morph(self, err: str):
+        self._morph_busy, self._morph_error = False, err
+        if err:
+            log.warning("pymorphy3: %s", err)
+        else:
+            self._init_typo()
+
+    def typo_status(self) -> str:
+        """Что с исправлением опечаток на самом деле: off, on, loading, installing, no_module, failed, no_layout, error."""
+        from . import morph
+        if self._typo_mode() == "off":
+            return "off"
+        if self.corrector is not None:
+            return "on"
+        if self._morph_busy:
+            return "installing"
+        if self._typo_mode() == "careful" and not morph.available():
+            return "failed" if self._morph_error else "no_module"
+        if self.pair is not None and not self.pair.ok:
+            return "no_layout"  # словари берутся у детектора раскладки, а он без пары раскладок не грузится
+        return "loading" if self.layout is None or self._typo_loading else "error"
 
     def _set_corrector(self, corr):
         self.corrector, self._typo_loading, self._typo_careful = corr, False, False

@@ -134,6 +134,23 @@ function meter(f, dim) { return h("div", { class: "meter" + (dim ? " dim" : "") 
 const put = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter(k => k != null && k !== false));
 const keys = (...ks) => ks.map((k, i) => [i ? h("span", { class: "plus" }, "+") : null, h("kbd", {}, k)]);
 
+// работает ли исправление опечаток: status.typo = { mode, state, error }; выключено вами или работает — строки нет
+const TYPO_STATE = {
+  loading: ["загружается", "accent", "словари читаются несколько секунд"],
+  installing: ["ставится модуль", "accent", "скачивается словарь форм слов, потом исправление включится само"],
+  no_module: ["не работает", "bad", "нет словаря форм слов (pymorphy3), он нужен режиму «Только явные опечатки»"],
+  failed: ["не работает", "bad", "словарь форм слов (pymorphy3) не поставился"],
+  no_layout: ["не работает", "bad", "в Windows нужны русская и английская раскладки"],
+  error: ["не работает", "bad", "словари не загрузились, подробности в логе"],
+};
+function typoLine(t) {
+  const s = t && TYPO_STATE[t.state];
+  if (!s) return null;
+  const retry = t.state === "no_module" || t.state === "failed";
+  return [h("span", { class: "tag " + s[1] }, s[0]), h("span", {}, ` ${s[2]}${t.error ? ": " + t.error : ""}. `),
+    retry ? h("button", { type: "button", class: "btn sm ghost", onclick: () => act("/api/typo/install", {}, "Ставлю модуль") },
+      t.state === "failed" ? "Повторить" : "Поставить") : null];
+}
 // строка о том, работает ли исправление раскладки: status.layout = { mode, text, ok }; выключено вами — строки нет
 function layoutLine(l, onlyProblem) {
   if (!l || l.mode === "off" || !l.text || (onlyProblem && l.ok)) return null;
@@ -850,7 +867,9 @@ function layoutSec(L) {
 function typoSec(d) {
   const P3 = [["Сегодня", d.periods.today], ["7 дней", d.periods.d7], ["30 дней", d.periods.d30]];
   const M = d.periods.d30;
-  if (!M.n) return d.mode !== "off" ? sec("Исправление опечаток", "включено", h("p", { class: "muted" }, "За 30 дней исправлений не было.")) : null;
+  const off = typoLine(d);  // включено, но не работает
+  if (!M.n) return d.mode !== "off" ? sec("Исправление опечаток", off ? null : "включено", off ? h("p", {}, off) : null,
+    h("p", { class: "muted" }, "За 30 дней исправлений не было.")) : null;
   const share = (x, n) => (n ? pct(x / n) : "—");
   const r = (name, f, sub) => h("tr", { class: sub ? "sub" : "" }, h("td", {}, name), P3.map(([, s]) => h("td", { class: "n" }, f(s))));
   const table = h("div", { class: "scroll" }, h("table", { class: "tbl" },
@@ -873,7 +892,7 @@ function typoSec(d) {
     d.mode === "off" ? "сейчас выключено, включить можно в настройках" : null,
   ].filter(Boolean);
   return sec("Исправление опечаток", h("span", {}, h("i", { class: "lg-fix" }), "исправлено ", h("i", { class: "lg-undo" }), "отменено"),
-    table, bars, small.length ? h("p", { class: "small muted after" }, small.join(" · ")) : null,
+    off ? h("p", {}, off) : null, table, bars, small.length ? h("p", { class: "small muted after" }, small.join(" · ")) : null,
     h("p", { class: "small after" }, h("a", { class: "btn sm ghost", href: "#settings:typo_mode" }, "Настройки")));
 }
 
@@ -971,8 +990,17 @@ async function settings() {
   const specs = d.schema.filter(s => s.tab !== "train");
   const layStatus = h("p", { class: "lay-status" });
   const paintLay = l => put(layStatus, layoutLine(l, false));
+  const typoStatus = h("p", { class: "lay-status" });
+  let typoSig = "";
+  const paintTypo = t => {  // только при изменении: иначе клик по кнопке теряется на ежесекундном обновлении
+    const next = JSON.stringify(t || null);
+    if (next === typoSig) return;
+    typoSig = next;
+    put(typoStatus, typoLine(t));
+  };
   paintLay(st0.layout);
-  live.lay = s => paintLay(s.layout);
+  paintTypo(st0.typo);
+  live.lay = s => { paintLay(s.layout); paintTypo(s.typo); };
   const wrap = h("div", { class: "settings" + (store.get("adv", false) ? " show-adv" : "") });
   const setAdv = on => { wrap.classList.toggle("show-adv", on); advBox[1].checked = on; store.set("adv", on); };
   const advBox = switchBox("Расширенные", store.get("adv", false), on => setAdv(on));
@@ -996,7 +1024,8 @@ async function settings() {
   specs.forEach(s => (groups[s.group] = groups[s.group] || []).push(s));
   const sections = Object.entries(groups).map(([g, list], i) => {
     const isLay = list.some(s => s.key === "layout_mode");  // группа раскладки: статус сверху, ссылка на исключения снизу
-    const node = sec(g, null, isLay ? layStatus : null, list.map(form.row), isLay ? h("p", { class: "lay-note" },
+    const isTypo = list.some(s => s.key === "typo_mode");
+    const node = sec(g, null, isLay ? layStatus : null, isTypo ? typoStatus : null, list.map(form.row), isLay ? h("p", { class: "lay-note" },
       "Слова, которые не нужно исправлять, — во вкладке ", h("a", { href: "#dict" }, "«Словарь»"), ".") : null);
     node.id = "grp-" + i;
     if (list.every(s => s.adv)) node.classList.add("adv");
