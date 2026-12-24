@@ -661,6 +661,8 @@ class App:
         from . import morph
         if self.updater is None or self._morph_busy or morph.available():
             return False
+        if getattr(self.updater, "busy", "") == "updating":
+            return False  # обновление пишет в то же окружение; после перезапуска модуль поставится сам
         self._morph_busy, self._morph_error = True, ""
 
         def work():
@@ -770,13 +772,12 @@ class App:
         if self._end() - 1 - len(word) < getattr(self, "layout_floor", 0):
             return  # отменённое не трогаем
         fx = self.corrector.correct(word, ctx, start)
-        other = fx is not None and bool(fx.word) and self._other_layout_word()
-        if other:
+        if fx is not None and fx.word and self._other_layout_word():
             fx = dc_replace(fx, word="")
         dev = getattr(self.cfg, "typo_dev_log", False)
         if glued:
             fx = self._glue_fix(word, fx)
-        elif not other and ch in phrase.END_CHARS and self._phrase_auto(ch, word, fx, t0):
+        elif ch in phrase.END_CHARS and self._phrase_auto(ch, word, fx, t0):
             return
         insist = not glued and fx is not None and bool(fx.word) and self._typo_insist(word, ctx)
         if dev:
@@ -896,6 +897,8 @@ class App:
         spans = phrase.tokens(text)
         if len(spans) < 2 or spans[-1][1] != len(text) or text[spans[-1][0]:] != word:
             return False
+        if self._other_layout_word():
+            return False  # последнее слово в другой раскладке: по нему нельзя судить и о соседях
         was = {(pos, now): typed for pos, typed, now in getattr(self, "typo_hist", None) or ()}
         undone = set(getattr(self, "undone_words", []))
         floor = getattr(self, "layout_floor", 0)
@@ -2717,8 +2720,8 @@ class App:
 
     def _update_apply(self, manual: bool = True) -> bool:
         """Поставить новую версию и перезапуститься (кнопка, трей или автообновление в простое)."""
-        if self.updater.busy:
-            return False
+        if self.updater.busy or self._morph_busy:
+            return False  # модуль для опечаток ставится в то же окружение: два pip сразу мешают друг другу
         log.info("ставлю обновление")
         self._bg(self.updater.apply, lambda st: self._update_restart(st, manual),
                  lambda e: self._notify("Обновление не удалось: " + str(e)[:150]))

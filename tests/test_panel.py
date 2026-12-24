@@ -732,6 +732,8 @@ class LayoutPanelTest(PanelBase):
         self.assertEqual({k: got.get(k) for k in want}, want)
         self.assertEqual(self.req("POST", "/api/typo/install", {})[0], 200)
         self.assertIn("install", self.app.calls)
+        self.app.typo_status = lambda: "loading"  # выбран другой режим: старая ошибка установки к нему не относится
+        self.assertIsNone(self.req("GET", "/api/status")[1]["typo"]["error"])
 
     def test_typo_mode_setting(self):
         spec = panel.SETTINGS_BY_KEY["typo_mode"]

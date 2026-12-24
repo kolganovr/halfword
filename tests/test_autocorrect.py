@@ -381,6 +381,18 @@ class AppTypoTest(unittest.TestCase):
             self.type_("надо мшуцы.")
         self.assertEqual(self.field.text, "надо мшуцы.")
 
+    def test_phrase_check_skips_other_layout_word_without_a_fix(self):
+        """Исправитель промолчал (на другой раскладке это частое слово): соседей по такому слову не меняем."""
+        self.other_layout()
+        self.me.cfg.typo_phrase = True
+        fx = self.me.corrector.correct("црфе", ["надо"])
+        self.assertFalse(fx is not None and fx.word)
+        with mock.patch.object(A.phrase, "rescore", return_value=[]) as rescore:
+            self.type_("надо црфе.")
+            rescore.assert_not_called()
+            self.type_(" надо дом.")
+            rescore.assert_called()
+
     def test_plain_typo_is_still_fixed_with_layout_detector(self):
         self.other_layout()
         self.type_("он напсиал ")
@@ -476,7 +488,35 @@ class AppTypoTest(unittest.TestCase):
         for mode in ("off", "auto"):
             self.me.cfg.typo_mode = mode
             self.me._init_typo()
-        self.assertEqual(self.calls, 0)
+        self.me.cmds.get(timeout=5)()  # дождаться загрузки, пока подмены на месте
+        self.assertEqual((self.calls, self.me.typo_status()), (0, "on"))
+
+    def test_module_install_and_update_do_not_overlap(self):
+        """Оба пишут в одно окружение: обновление ждёт установку модуля, установка не начинается посреди обновления."""
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.no_morph(lambda: gate.wait(5))
+        applied = []
+        up = self.me.updater
+        up.busy, up.apply = "updating", lambda: applied.append(1) or {}
+        self.assertFalse(self.me._install_morph())
+        up.busy = ""
+        self.assertTrue(self.me._install_morph())
+        self.assertFalse(self.me._update_apply())
+        self.assertEqual(applied, [])
+        gate.set()
+        self.me.cmds.get(timeout=5)()
+
+    def test_refresh_forgets_answers_given_without_the_module(self):
+        from halfword import morph, phrase
+        caches = (morph.parses, morph.compat, morph.is_word, phrase.forms)
+        self.addCleanup(morph.refresh)
+        morph.refresh()
+        with mock.patch.object(morph, "available", return_value=False):
+            morph.compat("синий", "лес"), morph.is_word("лес"), phrase.forms("лес")
+        self.assertTrue(all(c.cache_info().currsize for c in caches))
+        morph.refresh()
+        self.assertEqual([c.cache_info().currsize for c in caches], [0] * 4)
 
     def test_mode_switch_changes_thresholds(self):
         self.careful()

@@ -409,8 +409,9 @@ def layout_never_edit(app, body: dict) -> list[str]:
 def typo_state(app) -> dict:
     """Режим исправления опечаток и работает ли он: state как у App.typo_status, error — почему не встал модуль."""
     fn = getattr(app, "typo_status", None)
-    return {"mode": getattr(app.cfg, "typo_mode", "off"), "state": fn() if fn else None,
-            "error": (getattr(app, "_morph_error", "") or None) if fn else None}
+    state = fn() if fn else None
+    return {"mode": getattr(app.cfg, "typo_mode", "off"), "state": state,
+            "error": (getattr(app, "_morph_error", "") or None) if state == "failed" else None}
 
 
 def layout_state(app) -> dict:
@@ -978,7 +979,8 @@ class PanelServer:
                     raise PanelError("обновление недоступно в этой сборке", 501)
                 started = app._update_check_now() if path.endswith("check") else app._update_apply()
                 if not started:
-                    raise PanelError("обновление уже идёт", 409)
+                    raise PanelError("ставится модуль для опечаток, обновите через минуту"
+                                     if getattr(app, "_morph_busy", False) else "обновление уже идёт", 409)
                 return build_status(app)
             return call_main(app, f)
         if path == "/api/pause":

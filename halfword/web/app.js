@@ -903,6 +903,10 @@ async function usage() {
     pageHead("что происходит с подсказками", "Журнал подсказок", "Каждая показанная подсказка и что вы с ней сделали. Тексты в журнал не пишутся — только исходы.",
       segmented([[7, "7 дней"], [30, "30 дней"]], days, v => { days = +v; reload(); }, "Период")),
     box);
+  // строка об исправлении опечаток (ставится, не работает) перерисовывается, когда состояние сменилось
+  const typoSig = t => JSON.stringify([t.mode, t.state, t.error]);
+  let typoSeen = null;
+  live.typo = s => { if (s.typo && typoSeen && typoSig(s.typo) !== typoSeen) { typoSeen = typoSig(s.typo); reload(); } };
   // смена периода: старые цифры гаснут на время загрузки, ошибка — тостом, а не необработанным исключением
   async function reload() {
     box.classList.add("loading");
@@ -912,6 +916,7 @@ async function usage() {
     const [u, bl, ty] = await Promise.all([api("/api/usage?days=" + days), api("/api/blacklist"), api("/api/typo").catch(() => null)]);
     const L = u.layout && u.layout.n ? u.layout : null;
     const T = ty ? typoSec(ty) : null;
+    typoSeen = ty ? typoSig(ty) : null;
     if (!u.total && !L) { put(box, empty("За этот период в журнале пусто", "Поработайте с включёнными подсказками — исходы появятся здесь."), T); return; }
     if (!u.total) { put(box, layoutSec(L), T); return; }  // были только исправления раскладки и опечаток
     const srcName = k => (u.sources.find(s => s.src === k) || {}).name || k;

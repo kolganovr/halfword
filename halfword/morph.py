@@ -42,8 +42,9 @@ def refresh():
     global _OK
     importlib.invalidate_caches()
     _OK = None
-    parses.cache_clear()
-    is_word.cache_clear()
+    from . import phrase  # здесь, а не сверху: phrase сам импортирует этот модуль
+    for f in (parses, compat, is_word, phrase.forms):
+        f.cache_clear()
 
 
 def _ma():
