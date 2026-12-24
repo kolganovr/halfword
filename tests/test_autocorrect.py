@@ -358,6 +358,32 @@ class AppTypoTest(unittest.TestCase):
         self.type_("надо вкшму ")
         self.assertEqual(self.field.text, "надо вкшму ")
 
+    def other_layout(self):
+        """Режим «все похожие»: слово «мшуцы» это «views» на русской раскладке, исправитель видит в нём «мышцы»."""
+        self.me.cfg.layout_mode, self.me.cfg.learn = "suggest", False
+        self.me.layout = LayoutDetector(*typo.default_lexicons())
+        self.assertEqual(self.me.corrector.correct("мшуцы", ["надо"]).word, "мышцы")
+
+    def test_word_typed_in_other_layout_is_left(self):
+        self.other_layout()
+        self.type_("надо мшуцы ")
+        self.assertEqual(self.field.text, "надо мшуцы ")
+        self.type_("и надо мшуцы")
+        self.me._handle("enter_fix")
+        self.assertTrue(self.field.text.endswith("и надо мшуцы"))
+
+    def test_word_typed_in_other_layout_is_left_by_phrase_check(self):
+        self.other_layout()
+        self.me.cfg.typo_phrase = True
+        with mock.patch.object(A.phrase, "rescore", side_effect=AssertionError):
+            self.type_("надо мшуцы.")
+        self.assertEqual(self.field.text, "надо мшуцы.")
+
+    def test_plain_typo_is_still_fixed_with_layout_detector(self):
+        self.other_layout()
+        self.type_("он напсиал ")
+        self.assertEqual(self.field.text, "он написал ")
+
     def test_careful_missing_space_only_after_comma(self):
         self.careful()
         self.type_("вот дом,письмо ")

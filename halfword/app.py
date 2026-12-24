@@ -722,12 +722,13 @@ class App:
         if self._end() - 1 - len(word) < getattr(self, "layout_floor", 0):
             return  # отменённое не трогаем
         fx = self.corrector.correct(word, ctx, start)
-        if self._typo_mode() == "careful" and fx is not None and fx.word and self._other_layout_word():
+        other = fx is not None and bool(fx.word) and self._other_layout_word()
+        if other:
             fx = dc_replace(fx, word="")
         dev = getattr(self.cfg, "typo_dev_log", False)
         if glued:
             fx = self._glue_fix(word, fx)
-        elif ch in phrase.END_CHARS and self._phrase_auto(ch, word, fx, t0):
+        elif not other and ch in phrase.END_CHARS and self._phrase_auto(ch, word, fx, t0):
             return
         insist = not glued and fx is not None and bool(fx.word) and self._typo_insist(word, ctx)
         if dev:
