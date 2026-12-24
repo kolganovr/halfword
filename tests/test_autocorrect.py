@@ -351,6 +351,53 @@ class AppTypoTest(unittest.TestCase):
         self.type_("и напсиал ")
         self.assertEqual(self.field.text, "он написал и напсиал ")
 
+    def terminal(self):
+        """Окно терминала: UIA отдаёт строку без пробела в конце."""
+        self.me.exe = "windowsterminal.exe"
+        self.me.cfg.layout_auto_off = []
+        self.me.caret = SimpleNamespace(is_password=lambda h: False, text_after_caret=lambda n=1: "",
+                                        text_before_caret=lambda n=200: ("❯ " + self.field.text).rstrip(" ")[-n:])
+
+    def test_terminal_reset_after_space_keeps_words_apart(self):
+        self.terminal()
+        self.type_("он ")
+        self.me._handle("reset", "ctrl-bs")     # буфер забыт, в поле «он » с невидимым пробелом
+        self.me._handle("char", "н")            # поле букву ещё не показало
+        self.me._sync_field()
+        self.assertNotIn("онн", self.me.buf)
+        self.field.text += "н"
+        self.type_("апсиал ")
+        self.assertEqual(self.field.text, "он написал ")
+        self.assertEqual(self.me.predictor.user.uni.get("оннапсиал", 0), 0)
+
+    def test_terminal_glued_buffer_fixed_from_field(self):
+        self.terminal()
+        self.type_("вот он")
+        self.field.text = "вот он "             # пробел есть в поле, но не в буфере
+        self.type_("напсиал ")
+        self.assertEqual(self.field.text, "вот он написал ")
+        self.assertTrue(self.me.buf.endswith("вот он написал "))
+        self.assertEqual(self.me.predictor.user.uni.get("оннапсиал", 0), 0)
+
+    def test_same_word_typed_again_is_refusal(self):
+        self.type_("он напсиал ")
+        self.assertEqual(self.field.text, "он написал ")
+        for _ in range(len("написал ")):
+            self.field.text = self.field.text[:-1]
+            self.me.undo = None
+            self.me._handle("bs")
+        self.type_("напсиал ")
+        self.assertEqual(self.field.text, "он напсиал ")
+        self.assertNotIn("напсиал", self.me.predictor.user.trial)
+        self.assertGreaterEqual(self.me.predictor.user.uni.get("напсиал", 0), 1.0)
+
+    def test_same_typo_in_other_place_or_later_is_fixed(self):
+        self.type_("он напсиал и напсиал ")
+        self.assertEqual(self.field.text, "он написал и написал ")
+        self.me.typo_last = ("напсиал", ("и", "он"), self.me.typo_last[2] - A.RETYPE_S - 1)
+        self.type_("и он напсиал ")
+        self.assertTrue(self.field.text.endswith("и он написал "))
+
     def test_split_glued_word_and_undo(self):
         lex = _MemLex({"тихо": 6.0, "в": 7.0, "доме": 5.5})
         lm = _FakeLM({("тихо",): {"в": -1.0, "доме": -8.0}, ("тихо", "в"): {"доме": -1.0}})
@@ -602,6 +649,38 @@ class AppTypoTest(unittest.TestCase):
     def test_missed_space_and_typo(self):
         self.type_("он пришел,напсиал ")
         self.assertEqual(self.field.text, "он пришел, написал ")
+
+
+class RespaceTest(unittest.TestCase):
+    """Пробел, который буфер потерял, а поле показывает."""
+
+    def test_returns_lost_space(self):
+        self.assertEqual(A.respace("рыжий котспит ", "❯ рыжий кот спит"), "рыжий кот спит ")
+        self.assertEqual(A.respace("рыжийкотспит", "рыжий кот спит"), "рыжий кот спит")
+
+    def test_field_lags_or_runs_ahead(self):
+        self.assertEqual(A.respace("рыжий котспит", "рыжий кот сп"), "рыжий кот спит")
+        self.assertEqual(A.respace("рыжий котсп", "рыжий кот спит"), "рыжий кот сп")
+
+    def test_untouched(self):
+        for buf, field in [("рыжий кот ", "рыжий кот"),           # пробел в конце терминал не отдаёт
+                           ("длинноеслово", "длинное\n  слово"),   # перенос строки, а не пробел
+                           ("котик", "другой текст"),
+                           ("да", "д а"),                          # совпало слишком мало букв
+                           ("", "кот"), ("кот", "")]:
+            self.assertEqual(A.respace(buf, field), buf)
+
+
+class OtherLayoutTest(unittest.TestCase):
+    def test_frequent_word_in_other_layout_left_alone(self):
+        """Набрано не в той раскладке: буквы исправлять нельзя, даже если рядом есть похожее слово."""
+        c = AC.Corrector([_MemLex({"црфт": 0.0, "црф": 5.0, "молоко": 5.0, "what": 6.5})], params=AC.Params(index_zipf=3.0))
+        self.assertEqual(c.correct("црфе", []).word, "црф")
+        c.other = lambda w: {"црфе": "what"}.get(w, "")
+        self.assertTrue(c.other_layout("црфе"))
+        self.assertIsNone(c.correct("црфе", []))
+        self.assertFalse(c.other_layout("млоко"))
+        self.assertEqual(c.correct("млоко", []).word, "молоко")
 
 
 class GluedWordTest(unittest.TestCase):

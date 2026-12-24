@@ -133,6 +133,7 @@ class Params:
     phrase_margin: float = 0.5    # выигрыш каждой замены отдельно не меньше
     phrase_real_margin: float = 1.5  # то же, если набрано настоящее слово
     enter_gap: float = 2.0        # перед Enter (отменить нельзя): перевес над вторым кандидатом не меньше
+    other_zipf: float = 5.0       # набранное в другой раскладке - слово такой частоты и выше: это не опечатка
     phrase_right: int = 2         # на сколько слов вправо от выбора учитывать слова без вариантов
 
 
@@ -291,7 +292,8 @@ class Corrector:
     def __init__(self, lexicons: Iterable, known: Callable[[str], float] | None = None, lm=None,
                  params: Params | None = None, never: Iterable[str] = (),
                  is_word: Callable[[str], bool] | None = None,
-                 context_cands: Callable[[list[str]], list[str]] | None = None):
+                 context_cands: Callable[[list[str]], list[str]] | None = None,
+                 other: Callable[[str], str] | None = None):
         self.lexicons = tuple(lexicons)
         self.extra = known
         self.is_word = is_word    # морфословарь: слово существует (частоты не знает)
@@ -299,6 +301,7 @@ class Corrector:
         self.p = params or Params()
         self.never = {w.lower() for w in never}
         self.context_cands = context_cands
+        self.other = other        # те же клавиши в другой раскладке
         self._index: DeleteIndex | None = None
 
     # --- словари ---
@@ -350,6 +353,12 @@ class Corrector:
         cyr = any("а" <= ch <= "я" or ch == "ё" for ch in low)
         lat = any("a" <= ch <= "z" for ch in low)
         return cyr != lat
+
+    def other_layout(self, low: str) -> bool:
+        """Те же клавиши в другой раскладке дают частое слово: набрано не в той раскладке, буквы исправлять нельзя."""
+        if self.other is None or len(low) < 2 or self.p.other_zipf <= 0:
+            return False
+        return self.zipf(self.other(low)) >= self.p.other_zipf
 
     def candidates(self, low: str) -> set[str]:
         cyr = any("а" <= ch <= "я" or ch == "ё" for ch in low)
@@ -421,6 +430,8 @@ class Corrector:
             start = not ctx
         name = word[:1].isupper() and not start
         low = word.lower()
+        if self.other_layout(low):
+            return None
         if self.p.short_ctx and len(low) < self.p.min_len:
             return self._correct_short(word, low, ctx, start, name)
         if self.known(low):

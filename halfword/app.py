@@ -23,6 +23,7 @@ from . import config as C
 from . import autocorrect as AC
 from . import lm, phrase, rerank
 from . import panel
+from . import startup
 from . import updater as U
 from . import version
 from .caret import CaretLocator, SelectionTooLong
@@ -40,6 +41,7 @@ from .winhook import (GATE_DELIMS, LANG_ENGLISH, LANG_RUSSIAN, MAGIC, VK_BACK, V
 
 log = logging.getLogger("halfword")
 DEBUG = os.environ.get("HALFWORD_DEBUG") == "1"  # в лог пишется и текст подсказок — только для отладки
+PASSWORD_RETRY = 0.5  # с: как часто переспрашивать про поле пароля (зависшее окно отвечает до 0,4 с)
 WORD_END_RE = re.compile(rf"[{WORD_CH}]$")
 _WORD_CH_RE = re.compile(rf"[{WORD_CH}\-'’]")
 
@@ -57,6 +59,8 @@ SYNC_CHARS = 64        # сколько текста поля сверять с 
 INSERT_PACE = {"notepad.exe": (0.005, 0.02, 0.015)}
 SYNC_LAG = 3           # поле может отставать от буфера на столько символов (приложение ещё не вставило)
 TERMINAL_LAG = 12      # в терминале (Claude Code рисует ввод сам) поле отстаёт сильнее: до 5–6 символов на быстром наборе (T-108)
+RESPACE_MIN = 4        # пробелы из поля возвращаем в буфер, если совпало не меньше стольких букв
+RETYPE_S = 10.0        # слово набрали заново в стольких секундах после исправления: человек настаивает на своём
 TERMINAL_EXES = {"windowsterminal.exe", "conhost.exe", "openconsole.exe", "wezterm-gui.exe", "alacritty.exe", "mintty.exe"}
 RECENT_MAX = 32        # сколько недавних состояний буфера помнить
 FIELD_STALE_S = 1.5    # столько поле может показывать прежнее состояние буфера: стёртую букву, текст до замены
@@ -202,6 +206,31 @@ _WS_RE = re.compile(r"\s+")
 PROMPT_CHARS = set("❯>$#%")
 
 
+def respace(buf: str, field: str, lag_max: int = SYNC_LAG) -> str:
+    """Вернуть в конец буфера пробелы, которые в поле есть, а в буфере потеряны; буквы не меняются.
+
+    Терминал отдаёт строку без пробела в конце. Буфер, перечитанный из поля сразу после «кот », получает «кот», и
+    следующее слово приклеивается: «котспит». Замена такого «слова» стирает на символ меньше, чем стоит в поле.
+    Поле может отставать или опережать на lag_max букв. Перенос строки пробелом не считаем: длинное слово терминал
+    рвёт где угодно."""
+    b = [i for i, c in enumerate(buf) if not c.isspace()]
+    f = [i for i, c in enumerate(field) if not c.isspace()]
+    shifts = [(0, 0)] + [(k, 0) for k in range(1, lag_max + 1)] + [(0, k) for k in range(1, lag_max + 1)]
+    for lag, ahead in shifts:
+        bi, fi = b[:len(b) - lag], f[:len(f) - ahead]
+        n = min(len(bi), len(fi))
+        if n < RESPACE_MIN or any(buf[bi[-k]] != field[fi[-k]] for k in range(1, n + 1)):
+            continue
+        cuts = [bi[-k] + 1 for k in range(2, n + 1)
+                if bi[-k + 1] == bi[-k] + 1 and fi[-k + 1] > fi[-k] + 1
+                and buf[bi[-k]].isalpha() and buf[bi[-k] + 1].isalpha()
+                and "\n" not in field[fi[-k]:fi[-k + 1]]]
+        for i in cuts:  # справа налево: позиции левее не сдвигаются
+            buf = buf[:i] + " " + buf[i:]
+        return buf
+    return buf
+
+
 def join_field(field: str, tail: str) -> str:
     """Текст поля + набранное, которого в поле ещё нет. Терминал отдаёт строку без пробела в конце: «❯ » приходит
     как «❯», и склейка давала «❯lf vj;tim»: приглашение входило в слово, а замена стирала на символ меньше (T-141)."""
@@ -309,12 +338,14 @@ class App:
     # значения по умолчанию для полей, которые появились позже (тесты собирают App через __new__)
     gaps: list = []
     learned = None
+    unsure, unsure_at = False, 0.0  # не удалось узнать, пароль ли это: до ответа слова не запоминаем
     panel = None
     layout = None          # LayoutDetector; пока грузятся словари — None, работает прежнее правило в слове
     pair = None            # winhook.LayoutPair: установленные русская и английская раскладки
     layout_floor = 0       # абсолютная позиция: текст раньше неё детектору раскладки не отдаём (отменено, отклонено)
     undo = None            # автозамена, которую ещё можно отменить Backspace
     manual = None          # последний ручной перевод — повторная клавиша откатит
+    _pub_told = _pub_fail_told = False  # уже сказали, что общая модель качается или не скачалась
     miss = None            # MissWatch: пропуски раскладки для журнала
     layout_state = None    # счётчики отмен по словам (data/layout_state.json)
     _poll_job = None       # запланированный круг _poll (after id)
@@ -325,12 +356,12 @@ class App:
     _update_told = None
 
     def __init__(self):
-        self.cfg = C.Config.load()
+        self.cfg = C.Config.load(repair=True)
         self._wake = threading.Event()
         self.cmds: queue.Queue = WakeQueue(self._wake)  # команды из трея и потоков
         self.trainer = Trainer(lambda ev: self.cmds.put(lambda: self._on_train(ev)))
         self._base_seq = 0        # какая загрузка базовой модели последняя (старые ответы выбрасываем)
-        self.predictor = Predictor(self._load_base(), UserModel.load(C.USER_MODEL))
+        self.predictor = Predictor(self._load_base(), UserModel.load(C.USER_MODEL, repair=True))
         self._apply_predictor_cfg()
         self.predictor.user.decay(time.time())  # набранное руками тает: полураспад год
         self.stats = Stats(C.STATS_FILE)
@@ -604,9 +635,15 @@ class App:
         self.corrector, self._typo_loading = corr, False
         corr.extra = self._typo_known
         corr.context_cands = self._typo_likely
+        corr.other = self._other_keys
         self.predictor.user.suspect = self._typo_suspect
         self._update_gate()
         log.info("исправитель опечаток готов")
+
+    def _other_keys(self, w: str) -> str:
+        """Те же клавиши в другой раскладке ("" - таблицы клавиш нет)."""
+        det = getattr(self, "layout", None)
+        return det.keys.convert(w, not CYR_RE.search(w)).lower() if det is not None else ""
 
     def _typo_likely(self, ctx: list[str]) -> list[str]:
         """Вероятные следующие слова по двум предыдущим (кандидаты исправителю, Params.ctx_cands)."""
@@ -638,7 +675,14 @@ class App:
         if (self._typo_mode() != "auto" or self.corrector is None or self._auto_off() or self.password
                 or not (ch.isspace() or ch in GATE_DELIMS) or self.undo is not None):
             return  # undo взведён — это слово только что исправила раскладка
+        if self.pending_reload:
+            self._sync_field()
+            if self.pending_reload:
+                return  # поле ещё не показало набранное: где начало слова, неизвестно
         t0 = time.perf_counter()
+        got = AC.last_word(self.buf[:-1])
+        if got is not None and self.exe in TERMINAL_EXES and not self.corrector.known(got[0].lower()):
+            self._unglue()
         got, glued = AC.last_word(self.buf[:-1]), False
         if got is None:
             got, glued = AC.glued_word(self.buf[:-1]), True
@@ -653,9 +697,11 @@ class App:
             fx = self._glue_fix(word, fx)
         elif ch in phrase.END_CHARS and self._phrase_auto(ch, word, fx, t0):
             return
+        insist = not glued and fx is not None and bool(fx.word) and self._typo_insist(word, ctx)
         if dev:
-            self._dev(self._dev_decision(word, ctx, start, fx))
-        if fx is None or not fx.word:
+            rec = self._dev_decision(word, ctx, start, fx)
+            self._dev({**rec, "why": "retyped"} if insist else rec)
+        if fx is None or not fx.word or insist:
             return
         field = self.caret.text_before_caret(len(word) + 1 + SYNC_LAG + 1)
         if field and not self._field_ok(field):
@@ -686,7 +732,41 @@ class App:
         if not glued:
             self._typo_note(self._end() - 1 - len(word), word, fx.word)
         self._typo_apply(fix, [len(word)], learned=learned, plain=glued)
+        self.typo_last = None if glued else (word.lower(), tuple(ctx[-2:]), time.monotonic())
         log.debug("автоисправление опечатки (%s правки)", fx.edits)
+
+    def _unglue(self):
+        """Слово склеилось с предыдущим, потому что буфер потерял пробел: взять пробел из поля и выучить слово заново."""
+        field = self.caret.text_before_caret(SYNC_CHARS)
+        new = respace(self.buf, field, self._sync_lag()) if field else self.buf
+        if new == self.buf:
+            return
+        learned = self.learned
+        if learned and learned[0] == self._end() - 1:
+            self.predictor.user.unlearn(*learned[1:])
+        self.learned = None
+        self._reset_buf(new)
+        self._learn(self.buf[:-1])
+
+    def _typo_insist(self, word: str, ctx: list[str]) -> bool:
+        """Исправленное слово стёрли и сразу набрали так же после тех же слов: это отказ от исправления, как Backspace.
+        Слово учится с полным весом, без испытательного срока."""
+        last = getattr(self, "typo_last", None)
+        low = word.lower()
+        if last is None or last[:2] != (low, tuple(ctx[-2:])) or time.monotonic() - last[2] > RETYPE_S:
+            return False
+        self.typo_last = None
+        learned = self.learned
+        fresh = learned and learned[0] == self._end() - 1 and learned[-1].lower() == low
+        if fresh:
+            self.predictor.user.unlearn(*learned[1:])
+            self.predictor.user.learn(learned[1], learned[2], low)
+            self.learned = None
+        trial = getattr(self.predictor.user, "confirm", None)
+        if trial is not None:
+            trial(low)
+        self.undone_words = (getattr(self, "undone_words", []) + [low])[-50:]
+        return True
 
     def _typo_apply(self, fix, lens: list[int], learned=None, plain: bool = False):
         """Заменить хвост буфера и поля и взвести отмену. plain — отмена ничему не учит (фраза, пробел после знака)."""
@@ -818,7 +898,8 @@ class App:
         rec = {"ev": "word", "typed": word, "ctx": ctx[-2:], "start": start}
         if fx is None:
             low = word.lower()
-            rec["why"] = "skip" if not corr.correctable(word) else "known" if corr.known(low) else "no_cands"
+            rec["why"] = ("skip" if not corr.correctable(word) else "known" if corr.known(low)
+                          else "layout" if corr.other_layout(low) else "no_cands")
             return rec
         if fx.word:
             why = "fix"
@@ -833,7 +914,7 @@ class App:
     def _dev(self, rec: dict):
         """Режим разработчика (typo_dev_log): журнал решений исправителя с текстом слов, DEV_DIR/typo-ДАТА.jsonl.
         Только при явном включении; обычный журнал usage.jsonl текста не содержит."""
-        if not getattr(self.cfg, "typo_dev_log", False):
+        if not getattr(self.cfg, "typo_dev_log", False) or self.unsure:
             return
         try:
             C.DEV_DIR.mkdir(parents=True, exist_ok=True)
@@ -1350,6 +1431,7 @@ class App:
         except Exception:
             log.exception("веб-панель не запустилась")
         self._start_tray()
+        self._tell_recovered()
         self._update_started()
         if os.environ.pop("HALFWORD_OPEN_PANEL", None):
             self._open_panel()  # перезапуск после «Обновить» в панели: старая вкладка уже не пустит (новый ключ)
@@ -1460,8 +1542,16 @@ class App:
             log.exception("не сохранил модель/статистику")
         self.last_save = time.time()
 
+    def _check_password(self, hwnd):
+        """Поле пароля? Не удалось узнать — подсказки работают, но слова не запоминаем, пока не выясним."""
+        got = self.caret.is_password(hwnd)
+        self.password = bool(got)
+        self.unsure = got is None
+        self.unsure_at = time.time()
+        self._update_gate()
+
     def _learn(self, text: str):
-        if self.cfg.learn and WORD_END_RE.search(text):
+        if self.cfg.learn and not self.unsure and WORD_END_RE.search(text):
             got = self.predictor.learn_from(text)
             if got:
                 self.learned = (self._end() - len(self.buf) + len(text), *got)
@@ -1502,7 +1592,7 @@ class App:
             self.caret_moved = True
             self.exe = process_name(hwnd)
             self.blocked = self.exe in self.cfg.blacklist
-            self.password = False
+            self.password = self.unsure = False
             self._update_gate()
             self.usage.reset("window")
             log.debug("окно: %s%s", self.exe, " (чёрный список)" if self.blocked else "")
@@ -1521,14 +1611,15 @@ class App:
                 self._manage_llm()
             if self.need_check:
                 self.need_check = False
-                self.password = self.caret.is_password(hwnd)
-                self._update_gate()
+                self._check_password(hwnd)
                 if self.password:
                     log.debug("поле пароля — пропускаю")
                 elif not self.buf:
                     # после клика/стрелок/смены окна текст перед курсором перечитаем из поля в _refresh:
                     # там приложение уже вставило символ и не надо гадать, есть ли он в поле
                     self.pending_reload = True
+            elif self.unsure and time.time() - self.unsure_at >= PASSWORD_RETRY:
+                self._check_password(hwnd)
             if self.password:
                 if self.buf:
                     self._reset_buf()
@@ -2112,13 +2203,25 @@ class App:
             typed = self.buf
             lag = next((k for k in range(min(self._sync_lag(), len(typed)) + 1)
                         if field.rstrip(" ").endswith(typed[:len(typed) - k].rstrip(" "))), 0)
-            self._reset_buf(join_field(field, typed[len(typed) - lag:] if lag else ""))
+            seen = typed[:len(typed) - lag].strip()      # что из набранного поле уже показало
+            left = field.rstrip(" ")
+            left = left[:len(left) - len(seen)]
+            if typed.strip() and len(seen) < 3 and self.exe in TERMINAL_EXES and left[-1:].isalpha():
+                # пробел в конце строки терминал не отдаёт: «кот» это «кот », где новой буквы ещё нет, или «ко» + «т»
+                self.pending_reload = True
+                return
+            rest = typed[len(typed) - lag:] if lag else ""
+            if not lag and typed.strip() and not field.endswith(" ") and field.endswith(typed.rstrip(" ")):
+                rest = typed[len(typed.rstrip(" ")):]  # перечитали на самом пробеле, а в поле его не видно
+            self._reset_buf(join_field(field, rest))
             self.usage.reset("reload")
             log.debug("контекст из поля: %s симв.", len(field))
             return
         lag = self._sync_lag()
         if field_agrees(self.buf, field, lag, ahead=lag):
             self.sync_miss = 0
+            if self.exe in TERMINAL_EXES and (new := respace(self.buf, field, lag)) != self.buf:
+                self._reset_buf(new)  # буквы те же, потерян только пробел между словами
             return
         if self._field_stale(field):
             return  # поле ещё показывает стёртую букву или текст до замены: сверим на следующем нажатии
@@ -2364,6 +2467,14 @@ class App:
             title += ", загружается ИИ"
         return title
 
+    def _tell_recovered(self):
+        """Файл настроек или выученных слов был испорчен: сказать, что взяли взамен."""
+        for i, text in enumerate((getattr(self.cfg, "recovered", ""), self.predictor.user.recovered)):
+            if text:
+                log.warning("%s", text)
+                # иконка появляется в трее не сразу, до неё уведомление Windows теряет
+                self.root.after(3000 + 6000 * i, lambda t=text: self._notify(t))
+
     def _notify(self, text: str):
         if not self.tray:
             return
@@ -2432,6 +2543,16 @@ class App:
         up = self.updater
         if up.busy:
             return
+        # модели раньше проверки версии: без общей модели у нового человека подсказок почти нет
+        if up.need_pub():
+            if not up.state.get("pub_enabled_once") and not self._pub_told:
+                self._pub_told = True
+                self._notify("Скачиваю общую модель, 25 МБ. Пока её нет, подсказок мало")
+            self._bg(up.fetch_pub, self._on_pub_ready, self._on_pub_fail)
+            return
+        if up.need_lm():
+            self._bg(up.fetch_lm, self._on_lm_ready, lambda e: log.warning("языковая модель: %s", e))
+            return
         if up.due():
             self._bg(up.check, self._on_update_check)
             return
@@ -2440,11 +2561,12 @@ class App:
             idle = time.monotonic() - self._activity >= U.IDLE_BEFORE_RESTART_S
             if idle and not self.trainer.state["running"] and not self.llm_installing:
                 self._update_apply(manual=False)
-            return
-        if up.need_pub():
-            self._bg(up.fetch_pub, self._on_pub_ready, lambda e: log.warning("общая модель: %s", e))
-        elif up.need_lm():
-            self._bg(up.fetch_lm, self._on_lm_ready, lambda e: log.warning("языковая модель: %s", e))
+
+    def _on_pub_fail(self, e):
+        log.warning("общая модель: %s", e)
+        if not self.updater.state.get("pub_enabled_once") and not self._pub_fail_told:
+            self._pub_fail_told = True  # один раз за запуск; дальше повторяем молча
+            self._notify("Общая модель не скачалась, повторю через 10 минут. Пока подсказок мало. " + str(e)[:120])
 
     def _update_check_now(self) -> bool:
         if self.updater.busy:
@@ -2488,6 +2610,7 @@ class App:
         log.info("языковая модель скачана: %s", home)
         lm._loaded.clear()
         self._apply_predictor_cfg()
+        self._update_at = 0.0  # следующий шаг (проверка версии) — без минутной паузы
 
     def _on_pub_ready(self, path):
         """Общая модель скачана: один раз включить (дальше выключатель в трее и панели — за пользователем)."""
@@ -2497,7 +2620,8 @@ class App:
             self.updater.save()
             if not self.cfg.pub_fallback:
                 self._toggle_pub()
-                self._notify("Общая модель установлена: подсказок станет больше")
+            self._notify("Общая модель установлена: подсказок станет больше")
+        self._update_at = 0.0  # следом языковая модель, без минутной паузы
         self._sync_pub()  # уже включена (была полная) — перейти на скачанную ужатую
         self._refresh_tray()
 
@@ -2648,13 +2772,27 @@ class App:
 
 
 def main():
-    setup_logging()
+    try:
+        setup_logging()
+    except OSError as e:  # папка только для чтения (Program Files), диск полон
+        if startup.windowed():
+            startup.message(f"Halfword не может писать в папку данных:\n{C.DATA_DIR}\n\n{e}\n\n"
+                            "Перенесите папку программы туда, где у вас есть права, например в папку пользователя, "
+                            "и запустите install.bat оттуда.")
+        raise
     if not single_instance():
         log.info("уже запущено")
+        if startup.windowed():  # щёлкнули ярлык второй раз
+            startup.message("Halfword уже работает. Его иконка в трее, у часов; если не видно, нажмите стрелку "
+                            "рядом с часами.", error=False)
         return
     set_dpi_aware()
     try:
+        startup.fix_tcl()
         App().run()
-    except Exception:
+    except Exception as e:
         log.exception("упало")  # под pythonw иначе ошибку не увидеть
+        ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(single_instance.handle))  # окно не мешает запустить снова
+        if startup.windowed():
+            startup.message(startup.crash_text(e, C.DATA_DIR / "halfword.log"))
         raise

@@ -33,6 +33,7 @@ class ReadmeTest(unittest.TestCase):
             ("весит втрое больше", M.USER_WEIGHT, 3),
             ("умножается на m/(m+20)", (cfg.ev_prior, p.ev_prior), (20.0, 20.0)),
             ("со своими порогами 0.6", (cfg.pub_min_conf_word, cfg.pub_min_conf_next), (0.6, 0.6)),
+            ("общая основа вариантов показывается от 0.5", C.FRESH["stem_min_conf"], 0.5),
             ("слово от 3 набранных букв", p.lex_min_prefix, 3),
             ("(доля выше 0.9)", p.lex_max_conf, 0.9),
             ("до 10 вариантов", RR.K, 10),
@@ -51,6 +52,7 @@ class ReadmeTest(unittest.TestCase):
             ("короче 3 символов не показываем", cfg.min_insert_chars, 3),
             ("меньше 180 мс) — только от 4 символов", (cfg.fast_typing_ms, cfg.fast_min_insert), (180, 4)),
             ("`max_extra_words`, по умолчанию 0", cfg.max_extra_words, 0),
+            ("По умолчанию исправление опечаток выключено", cfg.typo_mode, "off"),
             ("новая версия ставится\nтолько по нажатию", cfg.auto_update, False),
         ]
         for text, code, said in facts:

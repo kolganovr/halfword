@@ -222,17 +222,21 @@ class CaretLocator:
         return text.replace("\r\n", "\n").replace("\r", "\n")
 
     # --- пароль ---
-    def is_password(self, hwnd) -> bool:
+    def is_password(self, hwnd) -> bool | None:
+        """None — узнать не удалось (ошибка или таймаут UI Automation): считать поле обычным нельзя."""
+        plain_edit = False
         info = _gti(hwnd)
         if info and info.hwndFocus:
             cls = ctypes.create_unicode_buffer(64)
             user32.GetClassNameW(info.hwndFocus, cls, 64)
             if "edit" in cls.value.lower() and user32.GetWindowLongW(info.hwndFocus, -16) & ES_PASSWORD:
                 return True
+            plain_edit = cls.value.lower() == "edit"  # у стандартного поля Windows признак пароля виден и без UIA
         if self._uia:
             try:
                 el = self._uia.GetFocusedElement()
-                return bool(el and el.CurrentIsPassword)
-            except Exception:
-                pass
-        return False
+                if el:
+                    return bool(el.CurrentIsPassword)
+            except Exception as e:
+                log.debug("UIA password: %s", e)
+        return False if plain_edit else None

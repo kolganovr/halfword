@@ -26,6 +26,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from . import config as C
+from . import safefile as SF
 from . import version
 from .model import NUM, WORD_RE, parse_context
 
@@ -358,7 +359,9 @@ def dict_payload(app, prefix: str = "", limit: int = 200) -> dict:
 
 
 def dict_forget(app, word: str) -> int:
-    return app.predictor.user.forget(word)
+    n = app.predictor.user.forget(word)
+    SF.last_copy(C.USER_MODEL).unlink(missing_ok=True)  # и из копии: новая запишется при сохранении
+    return n
 
 
 # --- исправление раскладки: исключения и статус ---

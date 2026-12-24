@@ -12,8 +12,10 @@ import heapq
 import math
 import os
 import json
+import logging
 import pickle
 import re
+import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from itertools import accumulate
@@ -22,8 +24,11 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from . import morph, typo
+from . import safefile as SF
 from . import rerank as RR
 from .layout import LayoutDetector, LayoutFix
+
+log = logging.getLogger("halfword.model")
 
 WORD_CH = r"0-9A-Za-zÀ-ÿА-Яа-яЁё"
 # адрес почты — одно слово: иначе «name@mail.com» учился как «name», «mail» и после имени подсказывался домен
@@ -229,6 +234,9 @@ TRIAL_WEIGHT = 0.1   # вес набора слова на испытатель�
 TRIAL_DAYS = 3       # столько разных дней набора — и слово своё
 
 
+LAST_COPY_S = 86400  # целую копию выученного обновлять раз в сутки
+
+
 class UserModel:
     """Счётчики набранного руками. Хранятся только счёты, не сырой текст."""
 
@@ -238,6 +246,7 @@ class UserModel:
         self.tri: dict[str, Counter] = defaultdict(Counter)
         self.case: dict[str, str] = {}
         self.decayed_at = 0.0
+        self.recovered = ""  # что сказать человеку, если файл оказался испорчен
         self.dirty = False
         self.version = 0  # растёт при каждой правке счётов: по нему предсказатель сбрасывает кэши
         self.changes: list[tuple[int, str | None, int]] = []  # (версия, слово, ±1); None — правка целиком
@@ -362,16 +371,40 @@ class UserModel:
         data = {"uni": self.uni, "bi": {k: dict(v) for k, v in self.bi.items()},
                 "tri": {k: dict(v) for k, v in self.tri.items()}, "case": self.case,
                 "decayed_at": self.decayed_at, "trial": self.trial}
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
+        text = json.dumps(data, ensure_ascii=False)
+        SF.write(path, text)
         self.dirty = False
+        last = SF.last_copy(path)
+        if not last.exists() or time.time() - last.stat().st_mtime > LAST_COPY_S:
+            SF.keep_last(path, text)
 
     @classmethod
-    def load(cls, path: Path) -> "UserModel":
+    def load(cls, path: Path, repair: bool = False) -> "UserModel":
+        """repair — файл испорчен: отложить его и взять последнюю целую копию (только сама программа при запуске)."""
+        if not repair:
+            return cls._parse(path)
+        if not path.exists():  # файл удалили, чтобы забыть набранное: копия не должна его вернуть
+            SF.last_copy(path).unlink(missing_ok=True)
+            return cls()
+        try:
+            return cls._parse(path)
+        except SF.BAD as e:
+            log.warning("user_model.json испорчен (%s)", type(e).__name__)
+        SF.set_aside(path)
+        try:
+            m = cls._parse(SF.last_copy(path))
+        except (OSError, *SF.BAD):
+            m = cls()
+        m.recovered = ("Файл выученных слов испорчен, " + ("взял последнюю целую копию." if m.uni else "начинаю заново.")
+                       + " Прежний файл: data/" + SF.broken_copy(path).name)
+        m.dirty = True
+        return m
+
+    @classmethod
+    def _parse(cls, path: Path) -> "UserModel":
         m = cls()
         if path.exists():
-            d = json.loads(path.read_text(encoding="utf-8"))
+            d = SF.read_dict(path)
             m.uni = Counter(d.get("uni", {}))
             for k, v in d.get("bi", {}).items():
                 m.bi[k] = Counter(v)
@@ -415,6 +448,7 @@ class Predictor:
         self.min_conf_extra = 0.60    # продлить подсказку ещё словом
         self.min_support = 3          # сколько раз пара/тройка должна встретиться
         self.stem_cover = 0.50        # общая основа для вариантов с такой суммарной вероятностью (0.60 → 0.50, T-115)
+        self.stem_min_conf = 0.0      # T-098: общая основа своей модели не ниже этой уверенности (после поправки на массу)
         # продлить подсказку следующими словами: на стенде вредит (Tab вставляет хвост целиком, неверный — портит
         # весь показ), выключено; было 2 при min_conf_extra 0.6
         self.max_extra_words = 0
@@ -1008,6 +1042,8 @@ class Predictor:
             # T-121: редкое слово, не прошедшее порог целиком, показывается началом (без пробела: подойдёт и другая
             # форма), но уверенность честная — с той же поправкой на массу под префиксом
             cover *= self._last_m1 / (self._last_m1 + self.ev_prior)
+        if cover < self.stem_min_conf:
+            return None  # T-098: при малой истории основа по одному-двум словам чаще мимо
         return Suggestion(insert=stem[len(prefix):], word=stem, confidence=cover,
                           level="stem", whole_word=False)
 
