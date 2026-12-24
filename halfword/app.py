@@ -1253,9 +1253,10 @@ class App:
         low = word.lower()
         marks = "".join(GATE_DELIMS)  # отменённое помнится вместе со знаком, на котором исправляли
         undone = any(low == w.strip(marks) for w in getattr(self, "undone_words", ()))
+        counts = {**((self.layout_state or {}).get("typo_undo") or {}), **((self.unsure_state or {}).get("typo_undo") or {})}
         cyr = any("а" <= c <= "я" or c == "ё" for c in low)
         if (self._end() - len(word) < getattr(self, "layout_floor", 0) or undone
-                or self._reject_key("typo " + low) in ((self.layout_state or {}).get("typo_undo") or {})
+                or self._reject_key("typo " + low) in counts
                 or (not cyr and self.exe in TERMINAL_EXES)):
             return
         fx = self.corrector.correct(word, ctx, start)
@@ -1631,6 +1632,7 @@ class App:
         if hwnd != self.fg:
             self.fg = hwnd
             self._reset_buf()
+            self.typo_last = None  # в другом окне повтор опечатки не отказ
             self._hide()  # подсказка была для другого окна: по Tab в новом её вставлять нельзя
             self.need_check = True
             self.pending_reload = False
@@ -1766,9 +1768,14 @@ class App:
 
     def _reset_buf(self, text: str = ""):
         """Другой текст вместо прежнего: старые ответы LLM, позиция каретки и показанные подсказки к нему не относятся."""
+        end = self._end()
         self.buf_off += len(self.buf) + 1
         self.buf = text[-BUF_MAX:]
-        self._typo_moved()
+        last = getattr(self, "typo_last", None)
+        if text and last is not None and last[3] is not None:
+            self.typo_last = (*last[:3], last[3] + self._end() - end)  # сверка с полем: исправленное стоит, где стояло
+        else:
+            self._typo_moved()
         self.erase = None
         self.anchor = None
         self.hold = None

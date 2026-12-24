@@ -555,6 +555,31 @@ class AppTypoTest(unittest.TestCase):
             self.type_("Елси ")
             self.assertEqual(self.field.text, "Елси ")
 
+    def test_same_typo_in_other_window_is_fixed(self):
+        self.type_("Елси ")
+        self.field.text = ""
+        with mock.patch.object(A, "user32", SimpleNamespace(GetForegroundWindow=lambda: 4321)):
+            self.type_("Елси ")
+        self.assertEqual(self.field.text, "Если ")
+
+    def test_field_resync_is_not_erasing(self):
+        """Буфер перечитан из поля, исправленное стоит на месте: повтор дальше не отказ, а стёртое и набранное отказ."""
+        for erase, want in ((False, "Если успею. Если "), (True, "Елси ")):
+            with self.subTest(erase=erase):
+                self.setUp()
+                self.type_("Елси успею. ")
+                self.me._reset_buf("ну вот. " + self.me.buf)
+                if erase:
+                    self._erase(len("Если успею. "))
+                self.type_("Елси ")
+                self.assertEqual(self.field.text, want)
+
+    def test_enter_remembers_undo_from_unknown_field(self):
+        self.me.unsure_state = {"typo_undo": {self.me._reject_key("typo напсиал"): 1}}
+        self.type_("он напсиал")
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "он напсиал")
+
     def test_refusal_in_unknown_field_teaches_nothing(self):
         """Не удалось узнать, пароль ли это: повторный набор исправление отменяет, но слово не учится."""
         self.me.caret.is_password = lambda h: None

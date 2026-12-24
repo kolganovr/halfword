@@ -939,7 +939,7 @@ class Predictor:
             return None
         if p < self.rr_fresh_t - self.rr_fresh_step * (min(rest, self.rr_fresh_max) - self.rr_min_rest):
             return None
-        word = match_case(self.surface(words[j]), prefix, sent_start)
+        word = match_case(self.pub.surface(words[j]), prefix, sent_start)  # большие буквы имён знает общая модель
         return Suggestion(insert=word[len(prefix):], word=word, confidence=p, level="rr", whole_word=True)
 
     def _lex(self, prefix: str, sent_start: bool) -> Suggestion | None:

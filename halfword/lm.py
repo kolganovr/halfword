@@ -185,6 +185,9 @@ class LM:
         return self.obuf[:n]
 
     def close(self):
+        if self._fresh is not None:
+            self._fresh.close()
+            self._fresh = None
         if self.h:
             self.lib.hwlm_free(self.h)
             self.h = None
