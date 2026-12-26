@@ -24,7 +24,7 @@ LN10 = math.log(10)
 _RU_KEYS = frozenset("".join(typo.ROWS["ru"]))
 _EN_KEYS = frozenset("".join(typo.ROWS["en"]))
 WORD_OK_RE = re.compile(r"[а-яёa-z]+")
-LAST_WORD_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*$")
+LAST_WORD_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*\Z")
 CTX_WORD_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
 SENT_END_RE = re.compile(r"(^|[.!?…\n])[\"»)\s]*$")
 
@@ -44,6 +44,28 @@ def last_word(text: str) -> tuple[str, list[str], bool] | None:
     ctx = [w.lower() for w in CTX_WORD_RE.findall(sent)]
     start = bool(SENT_END_RE.search(before)) and not ctx
     return m.group(0), ctx, start
+
+
+GLUED_RE = re.compile(r"(?:^|[\s\"«(])([а-яё]{2,})([,;:.!?])([а-яё]+)\Z", re.IGNORECASE)
+GLUED_ONE = frozenset("яивсукоа")           # слово из одной буквы после запятой
+NOT_AFTER_DOT = frozenset(("рф", "ру", "рус", "ком", "орг", "нет", "онлайн", "док", "москва", "дети", "сайт"))
+
+
+def glued_word(text: str) -> tuple[str, list[str], bool] | None:
+    """Слово, перед которым пропущен пробел после знака ("дом,кошка"): как last_word, или None. Только кириллица:
+    в латинице это адреса и код. После точки строже: сокращения ("т.е.") и адреса ("пример.рф") не трогаются."""
+    m = GLUED_RE.search(text)
+    if m is None:
+        return None
+    left, sep, word = m.groups()
+    low = word.lower()
+    if len(word) == 1 and (sep != "," or low not in GLUED_ONE):
+        return None
+    if sep in ".:" and (len(left) < 3 or len(word) < 3 or low in NOT_AFTER_DOT):
+        return None
+    if left.isupper() or word.isupper() and len(word) > 1:
+        return None
+    return last_word(text[:m.start(3)] + " " + word)
 
 
 @dataclass
@@ -105,6 +127,24 @@ class Params:
     split_two_zipf: float = 5.0  # часть из двух букв не реже (Zipf)   # порог частоты (Zipf) для однобуквенной части
     split_cost: float = 4.0       # цена пропущенного пробела (как цена правки в оценке)
     split_margin: float = 3.0     # перевес разреза над "как набрано" и над лучшим обычным кандидатом
+    phrase_top: int = 6           # перерешение фразы (phrase.py): сколько вторых вариантов исправителя брать
+    phrase_beam: int = 8          # ширина луча
+    phrase_real: float = 1.5      # плата за замену настоящего слова
+    phrase_margin: float = 0.5    # выигрыш каждой замены отдельно не меньше
+    phrase_real_margin: float = 1.5  # то же, если набрано настоящее слово
+    enter_gap: float = 2.0        # перед Enter (отменить нельзя): перевес над вторым кандидатом не меньше
+    other_zipf: float = 5.0       # набранное в другой раскладке - слово такой частоты и выше: это не опечатка
+    phrase_right: int = 2         # на сколько слов вправо от выбора учитывать слова без вариантов
+    latin: bool = True            # исправлять и слова латиницей
+    names: bool = True            # исправлять слово с большой буквы не в начале предложения (скорее имя)
+    morph_fix: bool = True        # исправлять слово, которое есть в морфословаре, но не в частотных
+    start_margin: float = 0.0     # слово с большой буквы в начале предложения: перевес над "как набрано" не меньше
+
+
+def careful() -> Params:
+    """Осторожный режим (typo_mode "careful"): только явные опечатки. Для тех, чьих слов и имён программа ещё не знает:
+    исправляет меньше, зато почти не трогает верные слова."""
+    return Params(margin=3.0, ambiguity=2.5, start_margin=5.0, short_ctx=False, latin=False, names=False, morph_fix=False)
 
 
 @dataclass
@@ -262,7 +302,8 @@ class Corrector:
     def __init__(self, lexicons: Iterable, known: Callable[[str], float] | None = None, lm=None,
                  params: Params | None = None, never: Iterable[str] = (),
                  is_word: Callable[[str], bool] | None = None,
-                 context_cands: Callable[[list[str]], list[str]] | None = None):
+                 context_cands: Callable[[list[str]], list[str]] | None = None,
+                 other: Callable[[str], str] | None = None):
         self.lexicons = tuple(lexicons)
         self.extra = known
         self.is_word = is_word    # морфословарь: слово существует (частоты не знает)
@@ -270,6 +311,7 @@ class Corrector:
         self.p = params or Params()
         self.never = {w.lower() for w in never}
         self.context_cands = context_cands
+        self.other = other        # те же клавиши в другой раскладке
         self._index: DeleteIndex | None = None
 
     # --- словари ---
@@ -320,7 +362,13 @@ class Corrector:
             return False
         cyr = any("а" <= ch <= "я" or ch == "ё" for ch in low)
         lat = any("a" <= ch <= "z" for ch in low)
-        return cyr != lat
+        return cyr != lat and (cyr or self.p.latin)
+
+    def other_layout(self, low: str) -> bool:
+        """Те же клавиши в другой раскладке дают частое слово: набрано не в той раскладке, буквы исправлять нельзя."""
+        if self.other is None or len(low) < 2 or self.p.other_zipf <= 0:
+            return False
+        return self.zipf(self.other(low)) >= self.p.other_zipf
 
     def candidates(self, low: str) -> set[str]:
         cyr = any("а" <= ch <= "я" or ch == "ё" for ch in low)
@@ -392,6 +440,11 @@ class Corrector:
             start = not ctx
         name = word[:1].isupper() and not start
         low = word.lower()
+        if self.other_layout(low) or name and not self.p.names:
+            return None
+        if not self.p.morph_fix and self.is_word is not None and self.is_word(low):
+            return None
+        margin = max(self.p.margin, self.p.start_margin) if word[:1].isupper() else self.p.margin
         if self.p.short_ctx and len(low) < self.p.min_len:
             return self._correct_short(word, low, ctx, start, name)
         if self.known(low):
@@ -409,7 +462,7 @@ class Corrector:
                 keep = self.keep_score(low, ctx)
                 over_split = sp_score - self.p.lm_weight * keep
                 best_regular = scored[0][0] if scored else -math.inf
-                if over_split >= self.p.split_margin and sp_score - best_regular >= self.p.split_margin:
+                if over_split >= max(margin, self.p.split_margin) and sp_score - best_regular >= self.p.split_margin:
                     joined = a + " " + b
                     sp_gap = sp_score - best_regular if scored else 99.0
                     cands = [(joined, round(sp_score, 2))] + [(w, round(s, 2)) for s, w, *_ in scored[:4]]
@@ -426,7 +479,7 @@ class Corrector:
         over = best[0] - self.p.lm_weight * keep
         fix = Fix(word=_recase(word, best[1]), typed=word, score=over, gap=gap, cost=best[2], edits=best[3],
                   candidates=[(w, round(s, 2)) for s, w, *_ in scored[:5]])
-        if over < self.p.margin or gap < self.p.ambiguity:
+        if over < margin or gap < self.p.ambiguity:
             fix.word = ""
         if name and self.p.name_strict and (best[2] > self.p.name_max_cost or over < self.p.name_margin):
             fix.word = ""

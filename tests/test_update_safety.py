@@ -31,11 +31,8 @@ class FetchTest(unittest.TestCase):
         self.up = U.Updater(lambda: None, repo=self.d, state_file=self.d / "update.json", pip=False)
 
     def curl(self, payload):
-        """curl.exe, который «скачивает» payload в файл после -o."""
-        def run(args, **kw):
-            Path(args[args.index("-o") + 1]).write_bytes(payload)
-            return SimpleNamespace(returncode=0, stderr="")
-        return run
+        """curl.exe, который «скачивает» payload в .part."""
+        return lambda url, part, *a: part.write_bytes(payload)
 
     def no_python(self, *a, **k):
         raise IOError("сертификат не прошёл")
@@ -54,17 +51,26 @@ class FetchTest(unittest.TestCase):
     def test_pub_curl_branch_checks_sha(self):
         dest = self.d / "pub.hwc"
         with mock.patch.object(U, "PUB_FILE", (self.url, sha(DATA), len(DATA))), \
-                mock.patch.object(S, "_download", self.no_python), \
-                mock.patch.object(U.shutil, "which", lambda n: "curl.exe"):
+                mock.patch.object(S, "_fetch_py", self.no_python):
             bad = DATA[:-1] + b"X"  # тот же размер, другое содержимое
-            with mock.patch.object(U.subprocess, "run", self.curl(bad)), self.assertRaises(U.UpdateError):
+            with mock.patch.object(S, "_fetch_curl", self.curl(bad)), self.assertRaises(U.UpdateError):
                 self.up.fetch_pub(dest)
             self.assertFalse(dest.exists())
             self.assertFalse(dest.with_name(dest.name + ".part").exists())
-            self.assertGreater(self.up.state.get("pub_failed_at", 0), 0)
-            with mock.patch.object(U.subprocess, "run", self.curl(DATA)):
+            self.assertGreater(self.up.state["pub_failed_at"], time.time() - 60)  # файл не тот: снова через сутки
+            with mock.patch.object(S, "_fetch_curl", self.curl(DATA)):
                 self.up.fetch_pub(dest)
         self.assertEqual(dest.read_bytes(), DATA)
+
+    def test_no_link_retries_in_ten_minutes(self):
+        self.up.cfg_get = lambda: SimpleNamespace(pub_model="", update_pub=True)
+        with mock.patch.object(U, "PUB_FILE", ("http://127.0.0.1:9/x", sha(DATA), len(DATA))), \
+                mock.patch.object(S, "RETRY_PAUSE_S", 0), mock.patch.object(U.C, "PUB_SMALL", self.d / "pub.hwc"):
+            with self.assertRaises(U.UpdateError):
+                self.up.fetch_pub()
+            self.assertFalse(self.up.need_pub())
+            self.up.state["pub_failed_at"] -= U.NET_RETRY_S
+            self.assertTrue(self.up.need_pub())
 
     def test_lm_both_branches_check_sha(self):
         home = self.d / "home"
@@ -73,13 +79,12 @@ class FetchTest(unittest.TestCase):
             self.up.fetch_lm(home)
         self.assertFalse((home / "hwlm.dll").exists())
         files = [(self.url, sha(DATA), len(DATA), "hwlm.dll")]
-        with mock.patch.object(U, "LM_FILES", files), mock.patch.object(S, "_download", self.no_python), \
-                mock.patch.object(U.shutil, "which", lambda n: "curl.exe"):
-            with mock.patch.object(U.subprocess, "run", self.curl(DATA[:-1] + b"X")), self.assertRaises(U.UpdateError):
+        with mock.patch.object(U, "LM_FILES", files), mock.patch.object(S, "_fetch_py", self.no_python):
+            with mock.patch.object(S, "_fetch_curl", self.curl(DATA[:-1] + b"X")), self.assertRaises(U.UpdateError):
                 self.up.fetch_lm(home)
             self.assertFalse((home / "hwlm.dll").exists())
             self.assertFalse((home / "hwlm.dll.part").exists())
-            with mock.patch.object(U.subprocess, "run", self.curl(DATA)):
+            with mock.patch.object(S, "_fetch_curl", self.curl(DATA)):
                 self.up.fetch_lm(home)
         self.assertEqual((home / "hwlm.dll").read_bytes(), DATA)
 

@@ -1,9 +1,16 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
-from dataclasses import dataclass, field, asdict
+import re
+from dataclasses import dataclass, field, fields, asdict
 from pathlib import Path
+
+from . import safefile as SF
+
+log = logging.getLogger("halfword.config")
 
 TOOL_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = Path(os.environ.get("HALFWORD_DATA") or TOOL_DIR / "data")  # переопределение — для тестов
@@ -15,7 +22,10 @@ USAGE_FILE = DATA_DIR / "usage.jsonl"  # журнал подсказок без 
 DEV_DIR = DATA_DIR / "dev"  # режим разработчика: журнал автоисправления с текстом слов (typo_dev_log)
 LAYOUT_STATE_FILE = DATA_DIR / "layout_state.json"  # сколько раз отменяли исправление раскладки для слова
 PREDICTOR_KEYS = ("min_conf_word", "min_conf_next", "min_support", "short_penalty", "max_extra_words", "min_conf_extra",
-                  "levels_off", "tri_min_conf", "ev_prior")
+                  "levels_off", "tri_min_conf", "ev_prior", "stem_min_conf")
+# Умолчания новой установки (нет ни config.json, ни своей модели). У тех, кто уже пользуется, остаются прежние:
+# ключа нет в их config.json, значит, берётся умолчание поля Config.
+FRESH = {"stem_min_conf": 0.5, "pub_fallback": True, "rerank_fresh": True, "typo_mode": "careful"}
 
 
 TEXTS_DIR = DATA_DIR / "texts"          # сюда можно просто положить свои .txt и .md
@@ -71,6 +81,8 @@ DEFAULT_BLACKLIST = [
     "windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe", "mintty.exe",
     "openconsole.exe", "excel.exe",
 ]
+# терминалы и удалённый стол: пароль там запрашивают обычным текстом, признака поля пароля у окна нет
+FRESH["blacklist"] = DEFAULT_BLACKLIST + ["putty.exe", "kitty.exe", "alacritty.exe", "wezterm-gui.exe", "mstsc.exe"]
 
 # автозамена раскладки молчит в терминалах и редакторах кода: там ввод часто и есть «не слово»
 DEFAULT_AUTO_OFF = [
@@ -79,9 +91,70 @@ DEFAULT_AUTO_OFF = [
     "openconsole.exe",
 ]
 LAYOUT_MODES = ("off", "suggest", "auto")
-TYPO_MODES = ("off", "auto")
+TYPO_MODES = ("off", "careful", "auto")
 TYPO_INDEX_FILE = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".halfword" / "typo_index.bin"
 LAYOUT_HOTKEYS = ("pause", "scroll_lock", "double_shift", "none")
+CHOICES = {"layout_mode": LAYOUT_MODES, "typo_mode": TYPO_MODES, "layout_hotkey": LAYOUT_HOTKEYS}
+LOWER = ("blacklist", "layout_auto_off", "layout_never", "typo_never")  # сравниваются в нижнем регистре
+RENAMED_EXE_RE = re.compile(r"^(.+?\.exe)(?!.*\.exe$)[.~_-].*$")
+
+
+def base_exe(name: str) -> str:
+    """Имя программы в нижнем регистре. Обновляясь на ходу, программа переименовывает свой запущенный файл
+    («app.exe.old»), и до перезапуска Windows отдаёт это имя: чёрный список и правила программ её бы не узнали."""
+    return RENAMED_EXE_RE.sub(r"\1", name.strip().lower())
+
+
+YES_NO = {"true": True, "yes": True, "да": True, "1": True, "false": False, "no": False, "нет": False, "0": False}
+
+
+def _value(key: str, kind: str, v):
+    """Значение из config.json, который правят руками: "false" и "0,5" в кавычках понимаем, строку вместо списка тоже.
+    Непонятное — ValueError: иначе опечатка молча снимала бы запрет на программу или роняла запуск."""
+    if kind == "bool":
+        if isinstance(v, bool):
+            return v
+        got = YES_NO.get(str(v).strip().lower())
+        if got is None:
+            raise ValueError(key)
+        return got
+    if kind in ("int", "float"):
+        if isinstance(v, str):
+            v = float(v.strip().replace(",", "."))
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            raise ValueError(key)
+        return round(v) if kind == "int" else v
+    if kind == "str":
+        if not isinstance(v, str):
+            raise ValueError(key)
+        if key not in CHOICES:
+            return v
+        if v.strip().lower() not in CHOICES[key]:
+            raise ValueError(key)
+        return v.strip().lower()
+    if kind.startswith("dict"):
+        if not isinstance(v, dict) or not all(isinstance(x, str) for x in v.values()):
+            raise ValueError(key)
+        return v
+    if isinstance(v, str) and v.strip() and not any(c in v for c in ",;"):
+        v = [v.strip()]  # одно имя без скобок; несколько через запятую не угадываем
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        raise ValueError(key)
+    if key == "blacklist":
+        return list(dict.fromkeys(map(base_exe, v)))
+    return [x.lower() for x in v] if key in LOWER else v
+
+
+def _values(d: dict) -> tuple[dict, list[str]]:
+    """Настройки из прочитанного файла и имена тех, что понять не удалось. Чужие ключи остаются как есть."""
+    kinds = {f.name: f.type for f in fields(Config)}
+    good, bad = {}, []
+    for k, v in d.items():
+        try:
+            good[k] = _value(k, kinds[k], v) if k in kinds else v
+        except (ValueError, OverflowError):
+            bad.append(k)
+    return good, bad
 
 
 @dataclass
@@ -100,6 +173,7 @@ class Config:
     # T-146: слабая своя модель (мало набрано) — шумные уровни выключить: uni (по одному слову), fix (опечатка), lex (словарь)
     levels_off: list[str] = field(default_factory=list)
     tri_min_conf: float = 0.0       # T-146: подсказка своей модели по двум словам (tri) — не ниже этой уверенности
+    stem_min_conf: float = 0.0      # T-190: общая основа своей модели не ниже этой уверенности; новая установка 0.5 (FRESH)
     ev_prior: float = 20.0          # T-121, D-072: уверенность дописывания × m/(m+20), m — сколько раз встречались слова с этим началом
     # Telegram в базовой модели (подбор — halfword.evaluate_tg): свежие сообщения весомее старых
     tg_half_life_years: float = 2.0  # вес вдвое меньше на каждые 2 года назад (0 — без затухания)
@@ -137,6 +211,7 @@ class Config:
     morph_bonus: float = 0.0        # T-083: согласование формы слова с левым контекстом (pymorphy3); 0 — выключено
     doc_cache: bool = False         # слова и пары из текущего поля с повышенным весом (+0.1 п.п.)
     rerank: bool = True             # T-086, D-060: решающая модель выбирает из вариантов n-грамм, общей модели и словаря
+    rerank_fresh: bool = False      # T-199: пока своих текстов нет, показом управляют деревья для новой установки (FRESH)
     lm: bool = True                 # T-122: признаки языковой модели в решающей модели (hwlm.dll и lm_t.hwl в .halfword)
     # T-091: общая модель на открытых текстах (Tatoeba и др.) подсказывает, когда своя молчит; файл — pub_model_path
     pub_fallback: bool = False
@@ -150,8 +225,10 @@ class Config:
     layout_hotkey: str = "pause"            # ручной перевод слова или выделения: pause | scroll_lock | double_shift | none
     layout_never: list[str] = field(default_factory=list)   # слова, которые не считать набранными не в той раскладке
     layout_auto_off: list[str] = field(default_factory=lambda: list(DEFAULT_AUTO_OFF))  # программы без автозамены
-    # опечатка в законченном слове («напсиал » → «написал »): off — не трогать, auto — исправлять на разделителе
+    # опечатка в законченном слове («напсиал » → «написал »): off — не трогать, careful — исправлять на разделителе только
+    # явные опечатки, auto — всё, что похоже на опечатку
     typo_mode: str = "off"
+    typo_phrase: bool = False       # на точке, ! и ? выбрать слова предложения заново с учётом соседей справа
     typo_never: list[str] = field(default_factory=list)     # слова, которые не исправлять (вторая отмена автозамены)
     typo_dev_log: bool = False      # режим разработчика: каждое закрытое слово и решение исправителя с текстом в DEV_DIR
     snippets: dict[str, str] = field(default_factory=dict)  # свои сокращения: «спс» → «спасибо»
@@ -171,29 +248,63 @@ class Config:
     blacklist: list[str] = field(default_factory=lambda: list(DEFAULT_BLACKLIST))
 
     @classmethod
-    def load(cls) -> "Config":
+    def load(cls, repair: bool = False) -> "Config":
+        """repair — чинить файл на диске (только сама программа при запуске, а не её дочерние процессы и команды)."""
         cfg = cls()
+        cfg.recovered = ""  # что сказать человеку, если файл оказался испорчен
+        d = None
         if CONFIG_FILE.exists():
-            d = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            d = cls._read(cfg, repair)
+        if d is not None:
             for k, v in d.items():
                 if hasattr(cfg, k):
                     setattr(cfg, k, v)
             if "layout_mode" not in d and d.get("layout_fix") is False:
                 cfg.layout_mode = "off"  # прежняя настройка «исправлять раскладку: нет»
         else:
+            if not USER_MODEL.exists() and not BASE_MODEL.exists():
+                for k, v in FRESH.items():
+                    setattr(cfg, k, v)
             cfg.save()
-        cfg.blacklist = [x.lower() for x in cfg.blacklist]
-        cfg.layout_auto_off = [x.lower() for x in cfg.layout_auto_off]
-        cfg.layout_never = [x.lower() for x in cfg.layout_never]
-        if cfg.layout_mode not in LAYOUT_MODES:
-            cfg.layout_mode = "suggest"
-        cfg.typo_never = [x.lower() for x in cfg.typo_never]
-        if cfg.typo_mode not in TYPO_MODES:
-            cfg.typo_mode = "off"
-        if cfg.layout_hotkey not in LAYOUT_HOTKEYS:
-            cfg.layout_hotkey = "pause"
         cfg._seen = asdict(cfg)
+        if repair and cfg.recovered:
+            cfg.save()
+        elif repair and CONFIG_FILE.exists():
+            SF.keep_last(CONFIG_FILE, json.dumps(d or cfg._seen, ensure_ascii=False, indent=2))
         return cfg
+
+    @staticmethod
+    def _read(cfg: "Config", repair: bool) -> dict:
+        """Настройки из файла; испорчен — из последней целой копии, нет и её — умолчания (пустой словарь)."""
+        try:
+            d, bad = _values(SF.read_dict(CONFIG_FILE))
+        except SF.BAD as e:
+            log.warning("config.json испорчен (%s)", e)
+        else:
+            if bad:
+                log.warning("config.json: непонятные значения: %s", ", ".join(bad))
+                try:
+                    old = _values(SF.read_dict(SF.last_copy(CONFIG_FILE)))[0]
+                except (OSError, *SF.BAD):
+                    old = {}
+                d.update({k: old[k] for k in bad if k in old})
+                cfg.recovered = ("В файле настроек непонятное значение: " + ", ".join(bad[:5])
+                                 + (" и другие" if len(bad) > 5 else "") + ". Взял прежнее или обычное.")
+                if repair:
+                    SF.copy_aside(CONFIG_FILE)
+                    cfg.recovered += " Ваш файл: data/" + SF.broken_copy(CONFIG_FILE).name
+            return d
+        if repair:
+            SF.set_aside(CONFIG_FILE)
+        try:
+            d = _values(SF.read_dict(SF.last_copy(CONFIG_FILE)))[0]
+            cfg.recovered = "Файл настроек испорчен, взял последние рабочие."
+        except (OSError, *SF.BAD):
+            d = {}
+            cfg.recovered = "Файл настроек испорчен, настройки сброшены: проверьте список программ, где Halfword молчит."
+        if repair:
+            cfg.recovered += " Прежний файл: data/" + SF.broken_copy(CONFIG_FILE).name
+        return d
 
     def save(self):
         """Пишет настройки, изменённые в этом процессе. Остальные ключи берутся из файла: их могли поправить
@@ -203,16 +314,21 @@ class Config:
         seen = getattr(self, "_seen", None)
         if seen is not None and CONFIG_FILE.exists():
             try:
-                disk = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                disk, bad = _values(SF.read_dict(CONFIG_FILE))
+                if bad:  # непонятную правку не берём: остаётся то, с чем программа работает
+                    log.warning("config.json: непонятные значения: %s", ", ".join(bad))
+                    SF.copy_aside(CONFIG_FILE)
+            except OSError:
                 disk = {}
-            if isinstance(disk, dict):
-                for k, v in out.items():
-                    if k in disk and v == seen.get(k) and disk[k] != v:
-                        out[k] = disk[k]
-                        setattr(self, k, disk[k])
-                out = {**{k: v for k, v in disk.items() if k not in out}, **out}  # чужие ключи не теряем
-        tmp = CONFIG_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, CONFIG_FILE)
+            except ValueError:  # испортили правкой, пока программа работала: её не затираем, а откладываем
+                SF.set_aside(CONFIG_FILE)
+                disk = {}
+            for k, v in out.items():
+                if k in disk and v == seen.get(k) and disk[k] != v:
+                    out[k] = disk[k]
+                    setattr(self, k, disk[k])
+            out = {**{k: v for k, v in disk.items() if k not in out}, **out}  # чужие ключи не теряем
+        text = json.dumps(out, ensure_ascii=False, indent=2)
+        SF.write(CONFIG_FILE, text)
+        SF.keep_last(CONFIG_FILE, text)
         self._seen = asdict(self)

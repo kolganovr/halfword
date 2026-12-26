@@ -26,6 +26,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from . import config as C
+from . import safefile as SF
 from . import version
 from .model import NUM, WORD_RE, parse_context
 
@@ -139,8 +140,14 @@ SETTINGS = [
        "в терминалах и редакторах кода набор часто и есть не слово.", "procs"),
     _s("typo_mode", "Опечатки", "Исправление опечаток",
        "«превет» → «привет» после пробела или знака препинания. Backspace сразу после замены возвращает как было; "
-       "второй раз отменили то же слово — больше его не трогаем. Статистика на вкладке «Журнал».",
-       "enum", choices=["off", "auto"], names={"off": "Выкл", "auto": "Исправлять сразу (Backspace — отменить)"}),
+       "второй раз отменили то же слово — больше его не трогаем. «Только явные» не трогает имена, латиницу и всё, в чём "
+       "программа не уверена. Статистика на вкладке «Журнал».",
+       "enum", choices=["off", "careful", "auto"],
+       names={"off": "Выкл", "careful": "Только явные опечатки", "auto": "Все похожие на опечатку"}),
+    _s("typo_phrase", "Опечатки", "Проверять фразу целиком",
+       "Когда поставлена точка, ! или ?, слова предложения выбираются заново с учётом соседних: так находятся опечатки, "
+       "из которых вышло другое настоящее слово. Работает, когда исправляются все похожие на опечатку. "
+       "Backspace сразу после замены возвращает как было.", "bool"),
     _s("auto_update", "Общее", "Обновляться автоматически",
        "Каждый день в 12:00 Halfword проверяет новую версию и ставит её сам, когда вы пару минут не печатаете: "
        "перезапуск занимает несколько секунд. Выкл — на главной появится кнопка «Обновить».", "bool"),
@@ -307,7 +314,7 @@ def set_blacklist(app, names) -> list[str]:
     for n in names:
         if not isinstance(n, str):
             raise PanelError("blacklist: только строки")
-        n = n.strip().lower()
+        n = C.base_exe(n)
         if not n:
             continue
         if len(n) > 100 or any(c in n for c in '\\/:*?"<>|\r\n'):
@@ -327,7 +334,7 @@ def block_exe(app, exe, on) -> list[str]:
     """Добавить программу в чёрный список или убрать из него. ГЛАВНЫЙ ПОТОК."""
     if not isinstance(exe, str) or not exe.strip() or not isinstance(on, bool):
         raise PanelError("нужны exe и on: true/false")
-    exe = exe.strip().lower()
+    exe = C.base_exe(exe)
     bl = [x for x in app.cfg.blacklist if x != exe]
     return set_blacklist(app, bl + [exe] if on else bl)
 
@@ -355,7 +362,9 @@ def dict_payload(app, prefix: str = "", limit: int = 200) -> dict:
 
 
 def dict_forget(app, word: str) -> int:
-    return app.predictor.user.forget(word)
+    n = app.predictor.user.forget(word)
+    SF.last_copy(C.USER_MODEL).unlink(missing_ok=True)  # и из копии: новая запишется при сохранении
+    return n
 
 
 # --- исправление раскладки: исключения и статус ---
@@ -395,6 +404,14 @@ def layout_never_edit(app, body: dict) -> list[str]:
         det.never = {w.lower() for w in cur}
         det._cache.clear()
     return sorted(cur)
+
+
+def typo_state(app) -> dict:
+    """Режим исправления опечаток и работает ли он: state как у App.typo_status, error — почему не встал модуль."""
+    fn = getattr(app, "typo_status", None)
+    state = fn() if fn else None
+    return {"mode": getattr(app.cfg, "typo_mode", "off"), "state": state,
+            "error": (getattr(app, "_morph_error", "") or None) if state == "failed" else None}
 
 
 def layout_state(app) -> dict:
@@ -510,12 +527,23 @@ def explain(p, text: str, s) -> dict:
                           f"(вместе {_pct(s.confidence)})")
             return out
         if s.level == "rr":  # D-060: решающая модель выбрала из вариантов всех источников
-            out.update(conf=s.confidence, need=p.rr_t_new)
-            out["why"] = f"решающая модель сравнила варианты и уверена в этом слове на {_pct(s.confidence)}"
+            need = p.rr_last[2]
+            out.update(conf=s.confidence, need=need)
+            out["why"] = (f"решающая модель сравнила варианты и уверена в этом слове на {_pct(s.confidence)} "
+                          f"при пороге {_pct(need)}")
+            return out
+        if s.level in ("fix", "lex"):  # у исправления опечатки и частотного словаря пороги свои
+            if not s.whole_word:
+                out["conf"] = s.confidence
+                out["why"] = f"слова частотного словаря начинаются одинаково (вместе {_pct(s.confidence)}), дописываем общее начало"
+                return out
+            need = p.typo_min_conf if s.level == "fix" else p.lex_min_conf
+            out.update(conf=s.confidence, need=need)
+            out["why"] = f"{LEVEL_NAMES[s.level]}: уверенность {_pct(s.confidence)} не ниже порога {_pct(need)}"
             return out
         if s.level == "stem":  # лидер не дотянул до порога — дописываем общее начало вариантов
             dist = p.distribution(c2, c1, prefix)[0]
-            lead = dist[0][1] if dist else 0.0
+            lead = dist[0][1] * _evidence(p, c2, c1, prefix) if dist else 0.0
             out.update(conf=lead, need=need)
             out["why"] = (f"уверенность лидера {_pct(lead)} ниже порога {_pct(need)}, но варианты начинаются одинаково "
                           f"(вместе {_pct(s.confidence)}) — дописываем общее начало")
@@ -532,11 +560,19 @@ def explain(p, text: str, s) -> dict:
     if not prefix and not ends_space:
         out["why"] = "после знака препинания без пробела — ждём пробел или букву"
         return out
+    if p.fresh_on():
+        return _explain_fresh(p, prefix, out)
     dist, sup, sup3 = p._dist(c2, c1, prefix)
+    if not dist and p.pub is not None:  # своя модель такого не видела: решала общая
+        out = explain(p.pub, text, None)
+        out["why"] = "своя модель таких слов не знает; общая: " + out["why"]
+        return out
     if not dist:
         out["why"] = "модель не знает слов с таким началом" if prefix else "модель не знает, что бывает после этих слов"
         return out
     w, pr = dist[0]
+    pr *= _evidence(p, c2, c1, prefix)
+    rest = len(w) - len(prefix)
     out.update(conf=pr, need=need)
     if w == prefix.lower():
         out["why"] = "слово уже дописано"
@@ -549,9 +585,42 @@ def explain(p, text: str, s) -> dict:
                       f"для слова до начала набора нужно не меньше {p.next_min_tri}")
     elif pr < need:
         short = " (порог выше: начало слова короче 4 букв)" if prefix and len(prefix) < 4 and p.short_penalty else ""
-        out["why"] = f"уверенность {_pct(pr)} ниже порога {_pct(need)}{short}"
-    else:
+        out["why"] = f"уверенность {_pct(pr)} ниже порога {_pct(need)}{short}{_too_short(rest, p.min_insert)}"
+    elif rest < p.min_insert:
         out["why"] = f"подсказка короче минимальной длины ({p.min_insert} симв.)"
+    else:
+        out["why"] = "такой вид подсказок выключен: у своей модели он пока чаще ошибается"
+    return out
+
+
+def _too_short(rest: int, least: int) -> str:
+    return f", и дописать осталось меньше {least} букв" if rest < least else ""
+
+
+def _evidence(p, c2: str, c1: str, prefix: str) -> float:
+    """Поправка T-121, как в Predictor._complete: мало известных слов с таким началом, уверенность ниже."""
+    if not prefix or p.ev_prior <= 0:
+        return 1.0
+    p._dist(c2, c1, prefix, top=1)
+    return p._last_m1 / (p._last_m1 + p.ev_prior)
+
+
+def _explain_fresh(p, prefix: str, out: dict) -> dict:
+    """Новая установка (T-199): показом управляют деревья, пороги своей модели ни при чём."""
+    if p.rr_last is None:
+        if prefix and p.pub.distribution("", "", prefix)[0]:  # с таким началом известно только само это слово
+            out["why"] = "слово уже дописано"
+            return out
+        out["why"] = "модель не знает слов с таким началом" if prefix else "модель не знает, что бывает после этих слов"
+        return out
+    w, pr, need, rest = p.rr_last
+    out.update(conf=pr, need=need)
+    word = f"«{p.pub.surface(w)}»"
+    if pr < need:
+        out["why"] = (f"вероятнее всего {word}, но уверенность {_pct(pr)} ниже порога {_pct(need)}"
+                      f"{_too_short(rest, p.rr_min_rest)}")
+    else:
+        out["why"] = f"вероятнее всего {word}, но подсказка короче минимальной длины ({p.rr_min_rest} симв.)"
     return out
 
 
@@ -597,7 +666,11 @@ def sandbox(app, text: str) -> dict:
     s = p.suggest(text)
     ms = (time.perf_counter() - t0) * 1000
     c2, c1, prefix, _start, _sp = parse_context(text)
+    q = p
     dist, sup = p.distribution(c2, c1, prefix)
+    if not dist and p.pub is not None:  # своих текстов нет: варианты даёт общая модель
+        q = p.pub
+        dist, sup = q.distribution(c2, c1, prefix)
     sug = None
     if s:
         sug = {"insert": s.insert, "word": s.word, "level": s.level, "level_name": LEVEL_NAMES.get(s.level, s.level),
@@ -607,7 +680,7 @@ def sandbox(app, text: str) -> dict:
     return {"suggestion": sug,
             "explain": explain(p, text, s),
             "ms": round(ms, 2), "context": {"c2": c2, "c1": c1, "prefix": prefix}, "theme": overlay_theme(app),
-            "top": [{"word": p.surface(w), "p": round(pr, 4), "support": sup.get(w, 0)} for w, pr in dist[:8]]}
+            "top": [{"word": q.surface(w), "p": round(pr, 4), "support": sup.get(w, 0)} for w, pr in dist[:8]]}
 
 
 LLM_SANDBOX_WAIT = 8.0
@@ -695,6 +768,7 @@ def build_status(app) -> dict:
           "exe_no_caret": app.stats.no_caret_apps(1).get(exe, 0) if exe else 0,
           "today": {k: t[k] for k in ("shown", "accepted", "saved")}}
     st["layout"] = layout_state(app)
+    st["typo"] = typo_state(app)
     st["version"] = version.status()
     up = getattr(app, "updater", None)
     if up is not None:
@@ -835,7 +909,7 @@ class PanelServer:
         if path == "/api/typo":
             from . import usage
             rows = self.usage_rows(30)
-            return {"mode": getattr(app.cfg, "typo_mode", "off"), "periods": typo_periods(rows),
+            return {**call_main(app, lambda: typo_state(app)), "periods": typo_periods(rows),
                     "daily": usage.typo_daily(rows, 30)}
         if path == "/api/dict":
             prefix = q.get("prefix", "")
@@ -847,10 +921,14 @@ class PanelServer:
         cfg_bl, nc = call_main(app, lambda: (list(app.cfg.blacklist), app.stats.no_caret_apps(30)))
         shown: dict[str, int] = {}
         for r in self.usage_rows(30):
-            a = (r.get("app") or "").lower()
+            a = C.base_exe(r.get("app") or "")
             if a:
                 shown[a] = shown.get(a, 0) + 1
-        names = set(shown) | {k.lower() for k in nc}
+        no_caret: dict[str, int] = {}
+        for k, v in nc.items():
+            no_caret[C.base_exe(k)] = no_caret.get(C.base_exe(k), 0) + v
+        nc = no_caret
+        names = set(shown) | set(nc)
         recent = [{"exe": n, "shown": shown.get(n, 0), "no_caret": nc.get(n, 0), "blocked": n in cfg_bl}
                   for n in names]
         recent.sort(key=lambda r: (-r["shown"], -r["no_caret"], r["exe"]))
@@ -888,13 +966,21 @@ class PanelServer:
                 app._install_llm()  # сам ничего не делает, если модель уже есть или качается
                 return build_status(app)
             return call_main(app, f)
+        if path == "/api/typo/install":
+            def f():
+                if not hasattr(app, "_install_morph"):
+                    raise PanelError("установка модуля недоступна в этой сборке", 501)
+                app._install_morph()  # сам ничего не делает, если модуль уже есть или ставится
+                return build_status(app)
+            return call_main(app, f)
         if path in ("/api/update/check", "/api/update/apply"):
             def f():
                 if getattr(app, "updater", None) is None:
                     raise PanelError("обновление недоступно в этой сборке", 501)
                 started = app._update_check_now() if path.endswith("check") else app._update_apply()
                 if not started:
-                    raise PanelError("обновление уже идёт", 409)
+                    raise PanelError("ставится модуль для опечаток, обновите через минуту"
+                                     if getattr(app, "_morph_busy", False) else "обновление уже идёт", 409)
                 return build_status(app)
             return call_main(app, f)
         if path == "/api/pause":

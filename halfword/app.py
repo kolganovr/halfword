@@ -15,14 +15,16 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 import webbrowser
 from collections import deque
 from dataclasses import replace as dc_replace
 
 from . import config as C
 from . import autocorrect as AC
-from . import lm, rerank
+from . import lm, phrase, rerank
 from . import panel
+from . import startup
 from . import updater as U
 from . import version
 from .caret import CaretLocator, SelectionTooLong
@@ -34,12 +36,13 @@ from .overlay import Overlay
 from .stats import Stats
 from .trainer import Trainer
 from .usage import MissWatch, Usage, layout_info, place
-from .winhook import (GATE_DELIMS, LANG_ENGLISH, LANG_RUSSIAN, MAGIC, VK_BACK, VK_RIGHT, VK_TAB, Hook, Shared,
+from .winhook import (GATE_DELIMS, LANG_ENGLISH, LANG_RUSSIAN, MAGIC, VK_BACK, VK_RIGHT, VK_TAB, Hook, Shared, main_stack,
                       focus_hkl, layout_pair, primary_lang, process_name, send_key, send_text, switch_layout,
                       user32, window_header, winmm)
 
 log = logging.getLogger("halfword")
 DEBUG = os.environ.get("HALFWORD_DEBUG") == "1"  # в лог пишется и текст подсказок — только для отладки
+PASSWORD_RETRY = 0.5  # с: как часто переспрашивать про поле пароля (зависшее окно отвечает до 0,4 с)
 WORD_END_RE = re.compile(rf"[{WORD_CH}]$")
 _WORD_CH_RE = re.compile(rf"[{WORD_CH}\-'’]")
 
@@ -48,6 +51,7 @@ def _word_ch(c: str) -> bool:
     return bool(_WORD_CH_RE.fullmatch(c))
 SHOW_DELAY_MS = 20     # потом уточняем позицию, когда приложение передвинет каретку
 SAVE_EVERY_S = 120
+ERROR_LOG_S = 60       # одну и ту же ошибку главного цикла писать в лог не чаще
 BUF_MAX = 2000
 SYNC_CHARS = 64        # сколько текста поля сверять с концом буфера после нажатия
 # темп вставки по программам: (пауза после каждого Backspace, пауза после стирания, пауза между буквами), с.
@@ -57,6 +61,8 @@ SYNC_CHARS = 64        # сколько текста поля сверять с 
 INSERT_PACE = {"notepad.exe": (0.005, 0.02, 0.015)}
 SYNC_LAG = 3           # поле может отставать от буфера на столько символов (приложение ещё не вставило)
 TERMINAL_LAG = 12      # в терминале (Claude Code рисует ввод сам) поле отстаёт сильнее: до 5–6 символов на быстром наборе (T-108)
+RESPACE_MIN = 4        # пробелы из поля возвращаем в буфер, если совпало не меньше стольких букв
+RETYPE_S = 10.0        # слово набрали заново в стольких секундах после исправления: человек настаивает на своём
 TERMINAL_EXES = {"windowsterminal.exe", "conhost.exe", "openconsole.exe", "wezterm-gui.exe", "alacritty.exe", "mintty.exe"}
 RECENT_MAX = 32        # сколько недавних состояний буфера помнить
 FIELD_STALE_S = 1.5    # столько поле может показывать прежнее состояние буфера: стёртую букву, текст до замены
@@ -68,9 +74,15 @@ SWITCH_CHECK_MS = 150  # через сколько проверить, что о
 SWITCH_OVERRIDE_S = 0.4  # столько хук переводит нажатия в новой раскладке, не спрашивая окно
 MANUAL_UNDO_S = 3.0    # повторная ручная клавиша за это время откатывает перевод
 SELECTION_MAX = 2000   # выделение длиннее ручная клавиша не переводит: целиком его из поля не прочитать
+PHRASE_BACK = 120      # перерешение фразы: заменять слова не дальше стольких символов от курсора
+PHRASE_BACK_PACED = 40  # то же там, где вставка идёт с паузами (INSERT_PACE)
+PHRASE_MS = 180        # не успели решить за столько — фразу не трогаем (хук держит ввод до GATE_MAX_S)
 USER_KNOWN = 3          # автоисправление: своё слово, набранное столько раз, исправлять нельзя
 PUB_KNOWN = 3           # и слово общей модели с таким счётом
 LAYOUT_STATE_MAX = 500  # столько слов со счётчиком отказов храним (самые давние забываем)
+EXIT_WAIT_S = 3.0       # «Выход» из трея: главный поток столько не начинает выход, значит, висит, завершаем сами (T-168)
+SHUTDOWN_WAIT_S = 10.0  # и столько ждём сам выход (остановка llama-server до 5 с, сохранение)
+EXIT_CLEAN_S = 1.0      # уборка перед принудительным выходом не дольше: её замки может держать зависший поток
 POLL_FAST_MS = 8       # шаг главного цикла, пока печатают
 POLL_STEPS = ((2.0, POLL_FAST_MS), (5.0, 25), (15.0, 50))  # секунд без нажатий → шаг, мс
 POLL_IDLE_MS = 100     # шаг в простое: событие из хука или потока будит цикл сразу (WakeQueue)
@@ -148,7 +160,20 @@ def field_agrees(buf: str, field: str, lag_max: int = SYNC_LAG, ahead: int = 0) 
         n = min(len(b0), len(fj))
         if n >= 2 and b0[-n:] == fj[-n:]:
             return True
-    return "\n" in buf and _line_agrees(_ws_free(buf[buf.rindex("\n") + 1:]), f, lag_max, ahead)
+    if "\n" not in buf:
+        return False
+    line = _ws_free(buf[buf.rindex("\n") + 1:])
+    if "\n" in field and _last_line_agrees(line, _ws_free(field[field.rindex("\n") + 1:]), lag_max, ahead):
+        return True
+    return _line_agrees(line, f, lag_max, ahead)
+
+
+def _last_line_agrees(line: str, last: str, lag_max: int, ahead: int) -> bool:
+    """Браузер отдаёт перед полем чата текст страницы, и начало нового сообщения стоит сразу после перевода строки.
+    Строка буфера и последняя строка поля сравниваются целиком: так верим и одной-двум буквам."""
+    if any(line[:len(line) - lag] == last for lag in range(min(lag_max, len(line)) + 1)):
+        return True
+    return bool(line) and any(line == last[:len(last) - j] for j in range(1, min(ahead, len(last) - 1) + 1))
 
 
 def _line_agrees(line: str, f: str, lag_max: int, ahead: int) -> bool:
@@ -183,6 +208,31 @@ _WS_RE = re.compile(r"\s+")
 PROMPT_CHARS = set("❯>$#%")
 
 
+def respace(buf: str, field: str, lag_max: int = SYNC_LAG) -> str:
+    """Вернуть в конец буфера пробелы, которые в поле есть, а в буфере потеряны; буквы не меняются.
+
+    Терминал отдаёт строку без пробела в конце. Буфер, перечитанный из поля сразу после «кот », получает «кот», и
+    следующее слово приклеивается: «котспит». Замена такого «слова» стирает на символ меньше, чем стоит в поле.
+    Поле может отставать или опережать на lag_max букв. Перенос строки пробелом не считаем: длинное слово терминал
+    рвёт где угодно."""
+    b = [i for i, c in enumerate(buf) if not c.isspace()]
+    f = [i for i, c in enumerate(field) if not c.isspace()]
+    shifts = [(0, 0)] + [(k, 0) for k in range(1, lag_max + 1)] + [(0, k) for k in range(1, lag_max + 1)]
+    for lag, ahead in shifts:
+        bi, fi = b[:len(b) - lag], f[:len(f) - ahead]
+        n = min(len(bi), len(fi))
+        if n < RESPACE_MIN or any(buf[bi[-k]] != field[fi[-k]] for k in range(1, n + 1)):
+            continue
+        cuts = [bi[-k] + 1 for k in range(2, n + 1)
+                if bi[-k + 1] == bi[-k] + 1 and fi[-k + 1] > fi[-k] + 1
+                and buf[bi[-k]].isalpha() and buf[bi[-k] + 1].isalpha()
+                and "\n" not in field[fi[-k]:fi[-k + 1]]]
+        for i in cuts:  # справа налево: позиции левее не сдвигаются
+            buf = buf[:i] + " " + buf[i:]
+        return buf
+    return buf
+
+
 def join_field(field: str, tail: str) -> str:
     """Текст поля + набранное, которого в поле ещё нет. Терминал отдаёт строку без пробела в конце: «❯ » приходит
     как «❯», и склейка давала «❯lf vj;tim»: приглашение входило в слово, а замена стирала на символ меньше (T-141)."""
@@ -212,13 +262,18 @@ def field_merge(buf: str, field: str, lag_max: int = SYNC_LAG, keyed: str = "") 
     """
     f = field.rstrip(" ")
     fs = _nospace(f)
+    ks = _nospace(keyed)
+    if len(ks) >= 2 and not fs.endswith(ks):
+        for j in range(1, min(lag_max, len(f) - 1) + 1):
+            if _nospace(f[:len(f) - j]).endswith(ks):
+                # поле впереди: события последних букв (и пробела перед ними) ещё в очереди и допишут их сами
+                return f[:len(f) - j].rstrip(" ") + keyed[len(keyed.rstrip(" ")):]
     for k in range(1, min(lag_max, len(buf)) + 1):
         head = buf[:len(buf) - k].rstrip(" ")
         hs = _nospace(head)
         m = min(8, len(hs), len(fs))
         if m >= 2 and fs[-m:] == hs[-m:]:
             return join_field(f, buf[len(head):])
-    ks = _nospace(keyed)
     if ks and not fs.endswith(ks):
         for k in range(1, len(keyed)):
             head = keyed[:len(keyed) - k]
@@ -285,28 +340,33 @@ class App:
     # значения по умолчанию для полей, которые появились позже (тесты собирают App через __new__)
     gaps: list = []
     learned = None
+    unsure, unsure_at = False, 0.0  # не удалось узнать, пароль ли это: до ответа слова не запоминаем
     panel = None
     layout = None          # LayoutDetector; пока грузятся словари — None, работает прежнее правило в слове
     pair = None            # winhook.LayoutPair: установленные русская и английская раскладки
     layout_floor = 0       # абсолютная позиция: текст раньше неё детектору раскладки не отдаём (отменено, отклонено)
     undo = None            # автозамена, которую ещё можно отменить Backspace
     manual = None          # последний ручной перевод — повторная клавиша откатит
+    _pub_told = _pub_fail_told = False  # уже сказали, что общая модель качается или не скачалась
     miss = None            # MissWatch: пропуски раскладки для журнала
     layout_state = None    # счётчики отмен по словам (data/layout_state.json)
+    unsure_state = None    # те же счётчики из полей, где пароль не исключён: только в памяти, до выхода
     _poll_job = None       # запланированный круг _poll (after id)
     _poll_ms = POLL_FAST_MS
     _activity = 0.0        # monotonic последнего события хука
     updater = None         # U.Updater (T-088)
     _update_at = 0.0
     _update_told = None
+    _morph_busy = False    # ставится pymorphy3 для режима «только явные опечатки»
+    _morph_error = ""      # почему он не поставился; пусто — не пробовали или всё хорошо
 
     def __init__(self):
-        self.cfg = C.Config.load()
+        self.cfg = C.Config.load(repair=True)
         self._wake = threading.Event()
         self.cmds: queue.Queue = WakeQueue(self._wake)  # команды из трея и потоков
         self.trainer = Trainer(lambda ev: self.cmds.put(lambda: self._on_train(ev)))
         self._base_seq = 0        # какая загрузка базовой модели последняя (старые ответы выбрасываем)
-        self.predictor = Predictor(self._load_base(), UserModel.load(C.USER_MODEL))
+        self.predictor = Predictor(self._load_base(), UserModel.load(C.USER_MODEL, repair=True))
         self._apply_predictor_cfg()
         self.predictor.user.decay(time.time())  # набранное руками тает: полураспад год
         self.stats = Stats(C.STATS_FILE)
@@ -337,6 +397,7 @@ class App:
         self.blocked = False
         self.password = False
         self.need_check = True
+        self.caret_moved = True      # курсор ставили мышью, стрелками или сменой окна: может стоять внутри слова
         self.dismissed = False
         self.suggestion = None
         self.last_seq = 0
@@ -345,6 +406,7 @@ class App:
         self.cw_ratio = 0.5   # ширина символа / высота строки, подстраивается по ходу
         self.last_save = time.time()
         self.tray = None
+        self._stopping, self._stopped = threading.Event(), threading.Event()  # выход начат, выход закончен
         cfg = self.cfg
         self.llm = LLM(cfg.llm_model, cfg.llm_threads, ctx=cfg.llm_ctx)
         self.llm_installing = None  # строка прогресса, пока скачивается модель
@@ -373,6 +435,7 @@ class App:
         self._icon_state = None
         self._menu_key = None
         self._pair_check = 0.0
+        self._typo_careful = False  # у исправителя пороги осторожного режима
         self.corrector = None       # автоисправление опечаток (T-167): грузится в потоке после словарей раскладки
         self._typo_loading = False
         self._init_layout()
@@ -393,6 +456,9 @@ class App:
         p.doc_weight = DOC_WEIGHT if cfg.doc_cache else 0.0
         p.rerank = rerank.load_score() if getattr(cfg, "rerank", True) else None  # T-086, D-060
         p.lm = lm.load() if p.rerank is not None and getattr(cfg, "lm", True) else None  # T-122
+        p.rr_fresh = getattr(cfg, "rerank_fresh", False)  # T-199
+        if p.rr_fresh and p.lm is not None and not p.base.uni:
+            p.lm.load_fresh()
         p.layout_fix = self._layout_mode() != "off"
         if self.layout:
             self.layout.never = {w.lower() for w in cfg.layout_never}
@@ -405,6 +471,7 @@ class App:
             self._apply_pub_cfg(p.pub)
         if getattr(self, "corrector", None) is not None:
             self.corrector.never = {w.lower() for w in cfg.typo_never}
+            self._typo_params()
         if hasattr(self, "layout"):
             self._init_typo()
             self._update_gate()
@@ -499,7 +566,7 @@ class App:
         if getattr(self, "shared", None) is None:
             return  # ещё в __init__: выставится, когда загрузится детектор
         layout = self._layout_mode() == "auto" and self.layout is not None and self.pair is not None and self.pair.ok
-        typo = self._typo_mode() == "auto" and getattr(self, "corrector", None) is not None
+        typo = self._typo_mode() != "off" and getattr(self, "corrector", None) is not None
         self.shared.layout_gate = (layout or typo) and not self._auto_off()
 
     def _auto_off(self) -> bool:
@@ -549,18 +616,33 @@ class App:
     def _typo_mode(self) -> str:
         return getattr(self.cfg, "typo_mode", "off")
 
+    def _typo_params(self):
+        """Пороги исправителя под режим: осторожный или обычный."""
+        mode = self._typo_mode()  # исправитель без pymorphy3 остался от обычного режима: осторожному он не годится
+        if self.corrector is not None and mode == "careful" and self.corrector.is_word is None:
+            self.corrector = None
+        if self.corrector is None or mode == "off" or (mode == "careful") == self._typo_careful:
+            return
+        self._typo_careful = mode == "careful"
+        self.corrector.p = AC.careful() if self._typo_careful else AC.Params()
+
     def _init_typo(self):
         """Исправитель опечаток строится в потоке (индекс двух правок ~12 с, потом из кэша на диске) и только при
         включённом режиме: словари берёт у детектора раскладки."""
         det = getattr(self, "layout", None)
-        if self._typo_mode() != "auto" or det is None or self.corrector is not None or self._typo_loading:
+        if self._typo_mode() == "off" or det is None or self.corrector is not None or self._typo_loading:
+            return
+        from . import morph
+        if self._typo_mode() == "careful" and not morph.available():
+            log.warning("осторожное исправление опечаток не работает: нет pymorphy3, без него задевались бы редкие формы")
+            if not self._morph_error:
+                self._install_morph()  # сами, как и модели, — один раз за запуск, дальше кнопкой в панели
             return
         self._typo_loading = True
         never = list(self.cfg.typo_never)
 
         def work():
             try:
-                from . import morph
                 is_word = morph.is_word if morph.available() else None
                 if is_word is not None:
                     is_word("тест")  # словарь pymorphy3 грузится здесь, а не на первом слове
@@ -574,13 +656,72 @@ class App:
 
         threading.Thread(target=work, daemon=True, name="typo-load").start()
 
+    def _install_morph(self) -> bool:
+        """Поставить pymorphy3 в фоне. False — уже ставится, уже стоит или ставить нечем."""
+        from . import morph
+        if self.updater is None or self._morph_busy or morph.available():
+            return False
+        if getattr(self.updater, "busy", "") == "updating":
+            return False  # обновление пишет в то же окружение; после перезапуска модуль поставится сам
+        self._morph_busy, self._morph_error = True, ""
+
+        def work():
+            try:
+                self.updater.install_morph()
+                morph.refresh()
+                err = "" if morph.available() else "модуль поставлен, но не находится"
+            except U.UpdateError as e:
+                err = str(e)
+            except Exception as e:  # noqa: BLE001 — иначе панель навсегда осталась бы с «ставится»
+                log.exception("установка pymorphy3")
+                err = str(e) or type(e).__name__
+            self.cmds.put(lambda: self._on_morph(err))
+
+        threading.Thread(target=work, daemon=True, name="morph-install").start()
+        return True
+
+    def _on_morph(self, err: str):
+        self._morph_busy, self._morph_error = False, err
+        if err:
+            log.warning("pymorphy3: %s", err)
+        else:
+            self._init_typo()
+
+    def typo_status(self) -> str:
+        """Что с исправлением опечаток на самом деле: off, on, loading, installing, no_module, failed, no_layout, error."""
+        from . import morph
+        if self._typo_mode() == "off":
+            return "off"
+        if self.corrector is not None:
+            return "on"
+        if self._morph_busy:
+            return "installing"
+        if self._typo_mode() == "careful" and not morph.available():
+            return "failed" if self._morph_error else "no_module"
+        if self.pair is not None and not self.pair.ok:
+            return "no_layout"  # словари берутся у детектора раскладки, а он без пары раскладок не грузится
+        return "loading" if self.layout is None or self._typo_loading else "error"
+
     def _set_corrector(self, corr):
-        self.corrector, self._typo_loading = corr, False
+        self.corrector, self._typo_loading, self._typo_careful = corr, False, False
+        self._typo_params()
         corr.extra = self._typo_known
         corr.context_cands = self._typo_likely
+        corr.other = self._other_keys
         self.predictor.user.suspect = self._typo_suspect
         self._update_gate()
         log.info("исправитель опечаток готов")
+
+    def _other_keys(self, w: str) -> str:
+        """Те же клавиши в другой раскладке ("" - таблицы клавиш нет)."""
+        det = getattr(self, "layout", None)
+        return det.keys.convert(w, not CYR_RE.search(w)).lower() if det is not None else ""
+
+    def _other_layout_word(self) -> bool:
+        """Детектор раскладки узнал в последнем слове другую раскладку: на плашке будет ⇄, буквы менять нельзя."""
+        det = getattr(self, "layout", None)
+        text = self._layout_text() if det is not None else ""
+        return bool(text and det.detect(text))
 
     def _typo_likely(self, ctx: list[str]) -> list[str]:
         """Вероятные следующие слова по двум предыдущим (кандидаты исправителю, Params.ctx_cands)."""
@@ -592,7 +733,7 @@ class App:
 
     def _typo_suspect(self, w: str) -> bool:
         """Новое слово похоже на опечатку: исправитель без контекста заменил бы его (тогда испытательный срок)."""
-        if self._typo_mode() != "auto" or self.corrector is None:
+        if self._typo_mode() == "off" or self.corrector is None:
             return False
         fx = self.corrector.correct(w, [], start=True)
         return bool(fx and fx.word)
@@ -609,20 +750,40 @@ class App:
 
     def _typo_auto(self, ch: str):
         """Слово закрыто разделителем и это опечатка — исправить и взвести отмену Backspace, как у раскладки."""
-        if (self._typo_mode() != "auto" or self.corrector is None or self._auto_off() or self.password
+        if (self._typo_mode() == "off" or self.corrector is None or self._auto_off() or self.password
                 or not (ch.isspace() or ch in GATE_DELIMS) or self.undo is not None):
             return  # undo взведён — это слово только что исправила раскладка
+        if self.pending_reload:
+            self._sync_field()
+            if self.pending_reload:
+                return  # поле ещё не показало набранное: где начало слова, неизвестно
+        t0 = time.perf_counter()
         got = AC.last_word(self.buf[:-1])
+        if got is not None and self.exe in TERMINAL_EXES and not self.corrector.known(got[0].lower()):
+            self._unglue()
+        got, glued = AC.last_word(self.buf[:-1]), False
+        if got is None:
+            got, glued = AC.glued_word(self.buf[:-1]), True
         if got is None:
             return
+        if glued and self._typo_mode() == "careful" and self.buf[-2 - len(got[0])] in ".:":
+            return  # после точки и двоеточия бывают адреса и сокращения
         word, ctx, start = got
         if self._end() - 1 - len(word) < getattr(self, "layout_floor", 0):
             return  # отменённое не трогаем
         fx = self.corrector.correct(word, ctx, start)
+        if fx is not None and fx.word and self._other_layout_word():
+            fx = dc_replace(fx, word="")
         dev = getattr(self.cfg, "typo_dev_log", False)
+        if glued:
+            fx = self._glue_fix(word, fx)
+        elif ch in phrase.END_CHARS and self._phrase_auto(ch, word, fx, t0):
+            return
+        insist = not glued and fx is not None and bool(fx.word) and self._typo_insist(word, ctx)
         if dev:
-            self._dev(self._dev_decision(word, ctx, start, fx))
-        if fx is None or not fx.word:
+            rec = self._dev_decision(word, ctx, start, fx)
+            self._dev({**rec, "why": "retyped"} if insist else rec)
+        if fx is None or not fx.word or insist:
             return
         field = self.caret.text_before_caret(len(word) + 1 + SYNC_LAG + 1)
         if field and not self._field_ok(field):
@@ -638,27 +799,159 @@ class App:
         fix = LayoutFix(erase=len(word) + 1, insert=fx.word + ch, original=word + ch, to_cyr=cyr, words=1,
                         margin=fx.score, auto=True, closed=True, switch=False)
         learned = self.learned
-        if learned and learned[0] == self._end() - 1 and learned[-1].lower() == word.lower() and " " in fx.word:
+        if glued and fx.word.strip().lower() == word.lower():
+            learned = None  # добавлен только пробел: слово выучено верно
+        elif learned and learned[0] == self._end() - 1 and learned[-1].lower() == word.lower() and " " in fx.word.strip():
             self.predictor.user.unlearn(*learned[1:])  # склейку забываем, два слова не учим
             learned = None
         elif learned and learned[0] == self._end() - 1 and learned[-1].lower() == word.lower():
             # набранное уже выучено на разделителе: учим задуманное слово вместо опечатки
             self.predictor.user.unlearn(*learned[1:])
-            self.predictor.user.learn(learned[1], learned[2], fx.word)
-            learned = self.learned = (learned[0] - len(word) + len(fx.word), learned[1], learned[2], fx.word)
+            self.predictor.user.learn(learned[1], learned[2], fx.word.strip())
+            learned = self.learned = (learned[0] - len(word) + len(fx.word), learned[1], learned[2], fx.word.strip())
         else:
             learned = None
+        if not glued:
+            self._typo_note(self._end() - 1 - len(word), word, fx.word)
+        self._typo_apply(fix, [len(word)], learned=learned, plain=glued)
+        # последнее поле: где кончается исправленное, пока оно стоит на месте; None: стёрли или неизвестно
+        self.typo_last = None if glued else (word.lower(), tuple(ctx[-2:]), time.monotonic(), self._end() - 1)
+        log.debug("автоисправление опечатки (%s правки)", fx.edits)
+
+    def _unglue(self):
+        """Слово склеилось с предыдущим, потому что буфер потерял пробел: взять пробел из поля и выучить слово заново."""
+        field = self.caret.text_before_caret(SYNC_CHARS)
+        new = respace(self.buf, field, self._sync_lag()) if field else self.buf
+        if new == self.buf:
+            return
+        learned = self.learned
+        if learned and learned[0] == self._end() - 1:
+            self.predictor.user.unlearn(*learned[1:])
+        self.learned = None
+        self._reset_buf(new)
+        self._learn(self.buf[:-1])
+
+    def _typo_insist(self, word: str, ctx: list[str]) -> bool:
+        """Исправленное слово стёрли и сразу набрали так же после тех же слов: это отказ от исправления, как Backspace.
+        Слово учится с полным весом, без испытательного срока."""
+        last = getattr(self, "typo_last", None)
+        low = word.lower()
+        if last is None or last[:2] != (low, tuple(ctx[-2:])) or time.monotonic() - last[2] > RETYPE_S:
+            return False
+        if last[3] is not None:
+            return False  # исправленное не стирали: это та же опечатка в другом месте, а не отказ (T-203)
+        self.typo_last = None
+        learned = self.learned
+        fresh = learned and learned[0] == self._end() - 1 and learned[-1].lower() == low
+        if fresh:
+            self.predictor.user.unlearn(*learned[1:])
+            self.predictor.user.learn(learned[1], learned[2], low)
+            self.learned = None
+        trial = getattr(self.predictor.user, "confirm", None)
+        if trial is not None and not self.unsure:
+            trial(low)
+        self.undone_words = (getattr(self, "undone_words", []) + [low])[-50:]
+        return True
+
+    def _typo_moved(self):
+        """Исправленное слово начали стирать или позиции в буфере сменились: повторный набор может быть отказом."""
+        last = getattr(self, "typo_last", None)
+        if last is not None:
+            self.typo_last = (*last[:3], None)
+
+    def _typo_apply(self, fix, lens: list[int], learned=None, plain: bool = False):
+        """Заменить хвост буфера и поля и взвести отмену. plain — отмена ничему не учит (фраза, пробел после знака)."""
         self._hide()
-        self.usage.typo_done("accepted", len(word), self.exe)
+        for n in lens:
+            self.usage.typo_done("accepted", n, self.exe)
         self.buf = self.buf[:max(0, len(self.buf) - fix.erase)]
         self._append(fix.insert)
         self.sync_due = self.pending_reload = False
         self.suggestion = None
-        self.undo = {"fix": fix, "prev": 0, "end": self._end(), "typo": True, "learned": learned,
-                     "trusted": self.sync_ok and self.exe not in TERMINAL_EXES}
+        self.undo = {"fix": fix, "prev": 0, "end": self._end(), "typo": True, "learned": learned, "plain": plain,
+                     "lens": lens, "trusted": self.sync_ok and self.exe not in TERMINAL_EXES}
         self.shared.undo_armed = True
         self._insert(fix.insert, erase=fix.erase)
-        log.debug("автоисправление опечатки (%s правки)", fx.edits)
+
+    def _typo_note(self, pos: int, typed: str, now: str):
+        """Запомнить (в памяти), что было набрано на месте исправленного слова: нужно перерешению фразы."""
+        if getattr(self, "typo_hist", None) is None:
+            self.typo_hist = deque(maxlen=50)
+        self.typo_hist.append((pos, typed, now))
+
+    def _glue_fix(self, word: str, fx):
+        """Пробел, пропущенный после знака: известное слово (или уже исправленное) с пробелом перед ним."""
+        now = fx.word if fx is not None and fx.word else word
+        if self.corrector.zipf_any(now.lower()) <= 0 and " " not in now:
+            return None
+        if fx is None:
+            return AC.Fix(word=" " + now, typed=word, score=0.0, gap=0.0, cost=0.0, edits=1)
+        return dc_replace(fx, word=" " + now)
+
+    def _phrase_auto(self, ch: str, word: str, fx, t0: float) -> bool:
+        """Предложение закрыто знаком: выбрать слова заново с учётом соседей справа (phrase.rescore) и заменить
+        хвост одной вставкой вместе с исправлением последнего слова. False — менять нечего."""
+        if not getattr(self.cfg, "typo_phrase", False) or self._typo_mode() != "auto":
+            return False  # замена настоящих слов по соседям осторожному режиму не подходит
+        text = self.buf[:-1]
+        spans = phrase.tokens(text)
+        if len(spans) < 2 or spans[-1][1] != len(text) or text[spans[-1][0]:] != word:
+            return False
+        if self._other_layout_word():
+            return False  # последнее слово в другой раскладке: по нему нельзя судить и о соседях
+        was = {(pos, now): typed for pos, typed, now in getattr(self, "typo_hist", None) or ()}
+        undone = set(getattr(self, "undone_words", []))
+        floor = getattr(self, "layout_floor", 0)
+        back = PHRASE_BACK_PACED if (self.exe or "") in INSERT_PACE else PHRASE_BACK
+        toks, free = [], []
+        for k, (a, b, plain) in enumerate(spans):
+            now = text[a:b]
+            typed = was.get((self.buf_off + a, now), now)
+            if k == len(spans) - 1 and fx is not None and fx.word:
+                now = fx.word
+            toks.append((typed, now, k == 0))
+            free.append(plain and len(text) - a <= back and self.buf_off + a >= floor
+                        and typed.lower() not in undone)
+        left = PHRASE_MS - (time.perf_counter() - t0) * 1000
+        if left <= 0:
+            return False
+        got = phrase.rescore(self.corrector, toks, movable=free.__getitem__, max_ms=left)
+        new = {i: AC._recase(toks[i][1], w) for i, w, _g in got}
+        if not new:
+            return False
+        if fx is not None and fx.word:
+            new.setdefault(len(spans) - 1, fx.word)
+        new = {i: w for i, w in new.items() if w != text[spans[i][0]:spans[i][1]]}
+        if not new:
+            return True   # фраза вернула последнее слово как набрано: одиночное исправление не нужно
+        first = spans[min(new)][0]
+        out, at = "", first
+        for i in sorted(new):
+            a, b, _plain = spans[i]
+            out += text[at:a] + new[i]
+            at = b
+        out += text[at:] + ch
+        old = text[first:] + ch
+        field = self.caret.text_before_caret(len(old) + SYNC_LAG + 1)
+        if (field and not self._field_ok(field)) or self.shared.gate_expired or self._typed_ahead():
+            self._dev({"ev": "skip", "typed": word, "why": "phrase"})
+            return True   # решать по устаревшему тексту нельзя и одному слову
+        learned = self.learned
+        last = len(spans) - 1
+        if last in new and " " not in new[last] and learned and learned[0] == self._end() - 1 \
+                and learned[-1].lower() == word.lower():
+            self.predictor.user.unlearn(*learned[1:])
+            self.predictor.user.learn(learned[1], learned[2], new[last])
+        self.learned = None
+        self._dev({"ev": "phrase", "was": old, "now": out,
+                   "words": [[toks[i][0], toks[i][1], w] for i, w in sorted(new.items())]})
+        cyr = any("а" <= c <= "я" or c == "ё" for c in out.lower())
+        self.typo_hist = None
+        self._typo_apply(LayoutFix(erase=len(old), insert=out, original=old, to_cyr=cyr, words=len(new), margin=0.0,
+                                   auto=True, closed=True, switch=False),
+                         [spans[i][1] - spans[i][0] for i in sorted(new)], plain=True)
+        log.debug("перерешение фразы (%s слов)", len(new))
+        return True
 
     def _self_fix(self, ch: str):
         """Журнал разработчика: слово стёрли Backspace и набрали заново. На разделителе после новой версии пишется
@@ -698,7 +991,8 @@ class App:
         rec = {"ev": "word", "typed": word, "ctx": ctx[-2:], "start": start}
         if fx is None:
             low = word.lower()
-            rec["why"] = "skip" if not corr.correctable(word) else "known" if corr.known(low) else "no_cands"
+            rec["why"] = ("skip" if not corr.correctable(word) else "known" if corr.known(low)
+                          else "layout" if corr.other_layout(low) else "no_cands")
             return rec
         if fx.word:
             why = "fix"
@@ -713,7 +1007,7 @@ class App:
     def _dev(self, rec: dict):
         """Режим разработчика (typo_dev_log): журнал решений исправителя с текстом слов, DEV_DIR/typo-ДАТА.jsonl.
         Только при явном включении; обычный журнал usage.jsonl текста не содержит."""
-        if not getattr(self.cfg, "typo_dev_log", False):
+        if not getattr(self.cfg, "typo_dev_log", False) or self.unsure:
             return
         try:
             C.DEV_DIR.mkdir(parents=True, exist_ok=True)
@@ -725,8 +1019,14 @@ class App:
 
     def _typo_undone(self, u: dict):
         """Отмена автоисправления: набранное слово — настоящее. Учим его (с полным весом, без испытательного
-        срока), вторая отмена того же слова — в исключения typo_never."""
+        срока), вторая отмена того же слова — в исключения typo_never. В поле, где пароль не исключён, ничего не
+        учим и на диск не пишем: исключение действует до выхода."""
         fix = u.get("full", u["fix"])
+        if u.get("plain"):
+            for n in u.get("lens", ()):
+                self.usage.typo_done("undone", n, self.exe)
+            self._dev({"ev": "undone", "typed": fix.original.strip()})
+            return
         word = fix.original.strip().strip("".join(GATE_DELIMS)).lower()
         learned = u.get("learned")
         if learned:
@@ -734,16 +1034,14 @@ class App:
             self.predictor.user.learn(learned[1], learned[2], word)
             self.learned = None
         trial = getattr(self.predictor.user, "confirm", None)
-        if trial is not None:
+        if trial is not None and not self.unsure:
             trial(word)
         self.usage.typo_done("undone", len(word), self.exe)
         self._dev({"ev": "undone", "typed": word})
         if not u.get("trusted", True):
             return
         key = self._reject_key("typo " + word)
-        if self.layout_state is None:
-            self.layout_state = {}
-        undo = self.layout_state.setdefault("typo_undo", {})
+        undo = self._reject_counts("typo_undo")
         n = undo.pop(key, 0) + 1
         undo[key] = n
         while len(undo) > LAYOUT_STATE_MAX:
@@ -751,17 +1049,14 @@ class App:
         if n >= 2:
             undo.pop(key)
             if word not in self.cfg.typo_never:
-                self.cfg.typo_never.append(word)
-                self.cfg.save()
+                if not self.unsure:
+                    self.cfg.typo_never.append(word)
+                    self.cfg.save()
                 if self.corrector is not None:
                     self.corrector.never.add(word)
             self.usage.typo_done("never", len(word), self.exe)
             log.info("слово ушло в исключения автоисправления (после второй отмены)")
-        try:
-            C.LAYOUT_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            C.LAYOUT_STATE_FILE.write_text(json.dumps(self.layout_state, ensure_ascii=False), encoding="utf-8")
-        except OSError:
-            log.exception("не сохранил layout_state.json")
+        self._save_rejects()
 
     def layout_status(self) -> str:
         """Для панели: почему исправление раскладки не работает или что оно работает."""
@@ -952,33 +1247,95 @@ class App:
         return any(w.startswith(start) or (len(w) >= least and start.startswith(w))
                    for w in getattr(self, "undone_words", ()))
 
-    def _layout_enter(self):
-        """Enter при автозамене (T-158): последнее слово исправить без пробела после него.
+    def _layout_enter(self) -> bool:
+        """Enter при автозамене (T-158): последнее слово исправить без пробела после него. → True, если слово набрано
+        в чужой раскладке (исправлено или нарочно оставлено): опечатку в нём не ищем.
 
         Хук придержал сам Enter и повторит его после решения; отмену Backspace не взводим: сообщение уже уйдёт.
         """
-        if (self._layout_mode() != "auto" or self.layout is None or self.pair is None or not self.pair.ok
-                or self._auto_off() or self.password):
-            return
+        if getattr(self, "layout", None) is None or self._auto_off() or self.password:
+            return False
         if self.pending_reload:
             self._sync_field()
         text = self._layout_text()
         fix = self.layout.detect_end(text) if text else None
-        if not fix or not fix.auto:
-            return
+        if not fix or not fix.auto or self._layout_mode() != "auto" or self.pair is None or not self.pair.ok:
+            return bool(fix)
         if self._undone_before(fix.original):
             log.debug("исправление перед Enter пропущено: это слово уже отменяли")
-            return
-        field = self.caret.text_before_caret(fix.erase + SYNC_LAG + 1)
-        if field and not self._field_ok(field):
-            log.debug("исправление перед Enter пропущено: поле не совпадает с буфером")
-            return
-        if self.shared.gate_expired:
-            return  # сторож уже отпустил Enter: сообщение могло уйти
-        if self._typed_ahead():
-            return
-        self._apply_layout(fix, "auto")
+            return True
+        why = self._enter_refused(fix.erase)
+        if why:
+            log.debug("исправление раскладки перед Enter пропущено: %s", why)
+            return True
+        try:
+            self._apply_layout(fix, "auto")
+        finally:
+            self.shared.typing = False
         log.debug("автозамена раскладки перед Enter (%s слов)", fix.words)
+        return True
+
+    def _enter_refused(self, erase: int) -> str:
+        """Последняя проверка перед заменой на Enter: почему нельзя стирать erase символов ("" — можно).
+
+        «Можно» занимает гейт (shared.typing): сторож уже не отпустит Enter между проверкой и стиранием. Снимает его
+        конец вставки, вызывающий обязан сделать это и при ошибке."""
+        field = self.caret.text_before_caret(erase + SYNC_LAG + 1)
+        if field and not self._field_ok(field):
+            return "field"
+        if getattr(self, "caret_moved", False) and _word_ch((self._after_caret() or " ")[0]):
+            return "inside"  # курсор поставили внутрь слова: перед ним только его начало
+        if self._typed_ahead():
+            return "late"
+        claim = getattr(self.hook, "claim_gate", None)
+        return "" if (claim() if claim else not self.shared.gate_expired) else "late"  # Enter уже отпущен: сообщение ушло
+
+    def _typo_enter(self):
+        """Enter придержан хуком: опечатка в последнем слове исправляется без разделителя после него.
+
+        Отменить нельзя (сообщение сразу уходит), поэтому строже, чем на пробеле: перевес над вторым кандидатом не
+        меньше Params.enter_gap, слова с большой буквы посреди предложения и уже отменённые не трогаются, в терминале
+        только кириллица (латиница там чаще команда)."""
+        if self._typo_mode() == "off" or self.corrector is None or self._auto_off() or self.password:
+            return
+        if self.pending_reload:
+            self._sync_field()
+        got = AC.last_word(self.buf)
+        if got is None:
+            return
+        word, ctx, start = got
+        low = word.lower()
+        marks = "".join(GATE_DELIMS)  # отменённое помнится вместе со знаком, на котором исправляли
+        undone = any(low == w.strip(marks) for w in getattr(self, "undone_words", ()))
+        counts = {**((self.layout_state or {}).get("typo_undo") or {}), **((self.unsure_state or {}).get("typo_undo") or {})}
+        cyr = any("а" <= c <= "я" or c == "ё" for c in low)
+        if (self._end() - len(word) < getattr(self, "layout_floor", 0) or undone
+                or self._reject_key("typo " + low) in counts
+                or (not cyr and self.exe in TERMINAL_EXES)):
+            return
+        fx = self.corrector.correct(word, ctx, start)
+        rec = {**self._dev_decision(word, ctx, start, fx), "enter": True}
+        weak = fx is None or not fx.word or fx.gap < self.corrector.p.enter_gap or (word[:1].isupper() and not start)
+        if weak and rec["why"] == "fix":
+            rec["why"] = "enter_weak"
+        self._dev(rec)
+        if weak:
+            return
+        why = self._enter_refused(len(word))
+        if why:
+            self._dev({"ev": "skip", "typed": word, "why": why})
+            return
+        try:
+            self._hide()
+            self.usage.typo_done("accepted", len(word), self.exe)
+            self.buf = self.buf[:len(self.buf) - len(word)]
+            self._append(fx.word)
+            self.sync_due = self.pending_reload = False
+            self.suggestion = None
+            self._insert(fx.word, erase=len(word))
+        finally:
+            self.shared.typing = False
+        log.debug("автоисправление опечатки перед Enter (%s правки)", fx.edits)
 
     def _typed_ahead(self) -> bool:
         """В окно уже ушли нажатия новее того, по которому решаем (T-174): стирание по буферу снесло бы их, а
@@ -1051,18 +1408,33 @@ class App:
 
     def _undone_before(self, original: str) -> bool:
         """Исправление этого текста (или одного из его слов) уже отменяли: есть счёт отказов в layout_state."""
-        undo = (self.layout_state or {}).get("undo") or {}
+        undo = {**((self.layout_state or {}).get("undo") or {}), **((self.unsure_state or {}).get("undo") or {})}
         return any(self._reject_key(t) in undo for t in [original, *original.split()] if t.strip())
+
+    def _reject_counts(self, name: str) -> dict:
+        """Счётчики отказов по хэшу слова. Не знаем, пароль ли это, — отдельные, которые на диск не попадут."""
+        attr = "unsure_state" if self.unsure else "layout_state"
+        if getattr(self, attr) is None:
+            setattr(self, attr, {})
+        return getattr(self, attr).setdefault(name, {})
+
+    def _save_rejects(self):
+        if self.unsure:
+            return
+        try:
+            C.LAYOUT_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            C.LAYOUT_STATE_FILE.write_text(json.dumps(self.layout_state, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            log.exception("не сохранил layout_state.json")
 
     def _count_reject(self, fix, info: dict):
         """Второй отказ от исправления того же слова (отмена автозамены или Esc на плашке) — в исключения (layout_never).
 
         Счётчики хранятся по хэшу слова, а не по тексту, и не больше LAYOUT_STATE_MAX: набранное на диск не пишем.
+        В поле, где пароль не исключён, и счёт, и исключение только в памяти.
         """
         key = self._reject_key(fix.original)
-        if self.layout_state is None:
-            self.layout_state = {}
-        undo = self.layout_state.setdefault("undo", {})
+        undo = self._reject_counts("undo")
         n = undo.pop(key, 0) + 1   # заново в конец: самые давние отказы забываются первыми
         undo[key] = n
         while len(undo) > LAYOUT_STATE_MAX:
@@ -1071,17 +1443,14 @@ class App:
             undo.pop(key)
             new = [w for w in self._never_words(fix.original) if w not in self.cfg.layout_never]
             if new:
-                self.cfg.layout_never.extend(new)
-                self.cfg.save()
+                if not self.unsure:
+                    self.cfg.layout_never.extend(new)
+                    self.cfg.save()
                 self.layout.never |= set(new)
                 self.layout._cache.clear()
             self.usage.layout_done("never", info, self.exe)
             log.info("слово ушло в исключения раскладки (после второй отмены)")
-        try:
-            C.LAYOUT_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            C.LAYOUT_STATE_FILE.write_text(json.dumps(self.layout_state, ensure_ascii=False), encoding="utf-8")
-        except OSError:
-            log.exception("не сохранил layout_state.json")
+        self._save_rejects()
 
     def _layout_key(self, vk: int) -> bool:
         """Ручная клавиша: повтор сразу после перевода откатывает; есть выделение — переводит его; иначе последнюю цепочку."""
@@ -1164,6 +1533,7 @@ class App:
         except Exception:
             log.exception("веб-панель не запустилась")
         self._start_tray()
+        self._tell_recovered()
         self._update_started()
         if os.environ.pop("HALFWORD_OPEN_PANEL", None):
             self._open_panel()  # перезапуск после «Обновить» в панели: старая вкладка уже не пустит (новый ключ)
@@ -1201,7 +1571,26 @@ class App:
         self._poll()
 
     def _poll(self):
+        """Круг главного цикла. Следующий ставим и после ошибки: иначе программа висела бы до перезапуска (T-168)."""
         self._poll_job = None
+        try:
+            self._poll_round()
+        except Exception as e:  # noqa: BLE001
+            self._log_error("круг главного цикла прервался", e)
+        finally:
+            self._poll_job = self.root.after(self._poll_ms, self._poll)
+
+    def _log_error(self, what: str, e: Exception):
+        """Ошибка и место в коде. Текст пишем только у ошибок диска: в остальных бывает набранное слово."""
+        seen, now = self.__dict__.setdefault("_errors_at", {}), time.monotonic()
+        key = (what, type(e))
+        if key in seen and now - seen[key] < ERROR_LOG_S:
+            return
+        seen[key] = now
+        log.error("%s: %s%s\n%s", what, type(e).__name__, f": {e}" if isinstance(e, OSError) else "",
+                  "".join(traceback.format_tb(e.__traceback__)))
+
+    def _poll_round(self):
         changed = typed = False
         try:
             while True:
@@ -1247,7 +1636,6 @@ class App:
         if changed:
             self._activity = now
         self._poll_ms = poll_delay(now - self._activity)
-        self._poll_job = self.root.after(self._poll_ms, self._poll)
 
     def _lat_done(self, t0: float, ep):
         """T-120: от нажатия (хук) до отрисовки плашки, мс; новому показу пишем в журнал, сводка в лог (только числа)."""
@@ -1263,19 +1651,30 @@ class App:
             lat.clear()
 
     def _save(self):
-        self.predictor.user.decay(time.time())  # раз в неделю, если приложение не перезапускали
-        try:
-            if self.predictor.user.dirty:
-                self.predictor.user.save(C.USER_MODEL)
-            if self.stats.dirty:
-                self.stats.save()
-            self.usage.flush()
-        except OSError:
-            log.exception("не сохранил модель/статистику")
+        """Каждый файл отдельно и при любой ошибке, не только диска: на модель в несколько МБ может не хватить памяти.
+        Несохранённое остаётся в памяти, повтор через SAVE_EVERY_S."""
         self.last_save = time.time()
+        user, stats = self.predictor.user, self.stats
+        user.decay(time.time())  # раз в неделю, если приложение не перезапускали
+        for what, due, write in (("модель", user.dirty, lambda: user.save(C.USER_MODEL)),
+                                 ("статистику", stats.dirty, stats.save), ("журнал", True, self.usage.flush)):
+            if not due:
+                continue
+            try:
+                write()
+            except Exception as e:  # noqa: BLE001
+                self._log_error(f"не сохранил {what}", e)
+
+    def _check_password(self, hwnd):
+        """Поле пароля? Не удалось узнать — подсказки работают, но слова не запоминаем, пока не выясним."""
+        got = self.caret.is_password(hwnd)
+        self.password = bool(got)
+        self.unsure = got is None
+        self.unsure_at = time.time()
+        self._update_gate()
 
     def _learn(self, text: str):
-        if self.cfg.learn and WORD_END_RE.search(text):
+        if self.cfg.learn and not self.unsure and WORD_END_RE.search(text):
             got = self.predictor.learn_from(text)
             if got:
                 self.learned = (self._end() - len(self.buf) + len(text), *got)
@@ -1308,14 +1707,16 @@ class App:
         if hwnd != self.fg:
             self.fg = hwnd
             self._reset_buf()
+            self.typo_last = None  # в другом окне повтор опечатки не отказ
             self._hide()  # подсказка была для другого окна: по Tab в новом её вставлять нельзя
             self.need_check = True
             self.pending_reload = False
             self.sync_ok, self.sync_miss = True, 0
             self.keyed = ""
+            self.caret_moved = True
             self.exe = process_name(hwnd)
             self.blocked = self.exe in self.cfg.blacklist
-            self.password = False
+            self.password = self.unsure = False
             self._update_gate()
             self.usage.reset("window")
             log.debug("окно: %s%s", self.exe, " (чёрный список)" if self.blocked else "")
@@ -1334,14 +1735,15 @@ class App:
                 self._manage_llm()
             if self.need_check:
                 self.need_check = False
-                self.password = self.caret.is_password(hwnd)
-                self._update_gate()
+                self._check_password(hwnd)
                 if self.password:
                     log.debug("поле пароля — пропускаю")
                 elif not self.buf:
                     # после клика/стрелок/смены окна текст перед курсором перечитаем из поля в _refresh:
                     # там приложение уже вставило символ и не надо гадать, есть ли он в поле
                     self.pending_reload = True
+            elif self.unsure and time.time() - self.unsure_at >= PASSWORD_RETRY:
+                self._check_password(hwnd)
             if self.password:
                 if self.buf:
                     self._reset_buf()
@@ -1371,12 +1773,16 @@ class App:
             self.buf = self.buf[:-1]
             self.keyed = self.keyed[:-1]
             self._unlearn_if_erased()
+            last = getattr(self, "typo_last", None)
+            if last is not None and last[3] is not None and self._end() < last[3]:
+                self._typo_moved()
             if getattr(self, "erase", None) is not None:
                 self.erase[2] = min(self.erase[2], self._end())
             self.usage.bs()
             self.dismissed = False
         elif kind == "enter_fix":
-            self._layout_enter()  # хук придержал Enter: решить по последнему слову, Enter повторится после
+            if not self._layout_enter():  # хук придержал Enter: решить по последнему слову, Enter повторится после
+                self._typo_enter()
             return True
         elif kind == "enter":
             # буфер не стираем: предыдущие абзацы и сообщения — контекст для LLM
@@ -1385,9 +1791,11 @@ class App:
             if self.buf:
                 self._append("\n")
             self.need_check = True
+            self.caret_moved = False  # дальше набор идёт с начала новой строки: внутри слова курсор не стоит
             self.anchor = None
             self.dismissed = False
             self.erase = None
+            self.typo_last = None  # сообщение ушло или началась новая строка: повтор опечатки там не отказ
             self.keyed = ""  # набранное до Enter в новой строке поля не стоит: с ним пересверка не сходилась (T-176)
             if self.exe in TERMINAL_EXES:
                 self.sync_ok, self.sync_miss = True, 0  # новая строка ввода: сверке новая попытка
@@ -1401,7 +1809,7 @@ class App:
             self._reset_buf()
             self.keyed = ""
             self.inword = None
-            self.need_check = True
+            self.need_check = self.caret_moved = True
             self.pending_reload = False
         elif kind == "dismiss":
             s = self.suggestion
@@ -1435,8 +1843,15 @@ class App:
 
     def _reset_buf(self, text: str = ""):
         """Другой текст вместо прежнего: старые ответы LLM, позиция каретки и показанные подсказки к нему не относятся."""
+        end = self._end()
         self.buf_off += len(self.buf) + 1
         self.buf = text[-BUF_MAX:]
+        last = getattr(self, "typo_last", None)
+        at = last[3] + self._end() - end if text and last is not None and last[3] is not None else 0
+        if at > self.buf_off:
+            self.typo_last = (*last[:3], at)  # сверка с полем: исправленное стоит, где стояло
+        else:
+            self._typo_moved()
         self.erase = None
         self.anchor = None
         self.hold = None
@@ -1923,13 +2338,25 @@ class App:
             typed = self.buf
             lag = next((k for k in range(min(self._sync_lag(), len(typed)) + 1)
                         if field.rstrip(" ").endswith(typed[:len(typed) - k].rstrip(" "))), 0)
-            self._reset_buf(join_field(field, typed[len(typed) - lag:] if lag else ""))
+            seen = typed[:len(typed) - lag].strip()      # что из набранного поле уже показало
+            left = field.rstrip(" ")
+            left = left[:len(left) - len(seen)]
+            if typed.strip() and len(seen) < 3 and self.exe in TERMINAL_EXES and left[-1:].isalpha():
+                # пробел в конце строки терминал не отдаёт: «кот» это «кот », где новой буквы ещё нет, или «ко» + «т»
+                self.pending_reload = True
+                return
+            rest = typed[len(typed) - lag:] if lag else ""
+            if not lag and typed.strip() and not field.endswith(" ") and field.endswith(typed.rstrip(" ")):
+                rest = typed[len(typed.rstrip(" ")):]  # перечитали на самом пробеле, а в поле его не видно
+            self._reset_buf(join_field(field, rest))
             self.usage.reset("reload")
             log.debug("контекст из поля: %s симв.", len(field))
             return
         lag = self._sync_lag()
         if field_agrees(self.buf, field, lag, ahead=lag):
             self.sync_miss = 0
+            if self.exe in TERMINAL_EXES and (new := respace(self.buf, field, lag)) != self.buf:
+                self._reset_buf(new)  # буквы те же, потерян только пробел между словами
             return
         if self._field_stale(field):
             return  # поле ещё показывает стёртую букву или текст до замены: сверим на следующем нажатии
@@ -2175,6 +2602,14 @@ class App:
             title += ", загружается ИИ"
         return title
 
+    def _tell_recovered(self):
+        """Файл настроек или выученных слов был испорчен: сказать, что взяли взамен."""
+        for i, text in enumerate((getattr(self.cfg, "recovered", ""), self.predictor.user.recovered)):
+            if text:
+                log.warning("%s", text)
+                # иконка появляется в трее не сразу, до неё уведомление Windows теряет
+                self.root.after(3000 + 6000 * i, lambda t=text: self._notify(t))
+
     def _notify(self, text: str):
         if not self.tray:
             return
@@ -2243,6 +2678,16 @@ class App:
         up = self.updater
         if up.busy:
             return
+        # модели раньше проверки версии: без общей модели у нового человека подсказок почти нет
+        if up.need_pub():
+            if not up.state.get("pub_enabled_once") and not self._pub_told:
+                self._pub_told = True
+                self._notify("Скачиваю общую модель, 25 МБ. Пока её нет, подсказок мало")
+            self._bg(up.fetch_pub, self._on_pub_ready, self._on_pub_fail)
+            return
+        if up.need_lm():
+            self._bg(up.fetch_lm, self._on_lm_ready, lambda e: log.warning("языковая модель: %s", e))
+            return
         if up.due():
             self._bg(up.check, self._on_update_check)
             return
@@ -2251,11 +2696,12 @@ class App:
             idle = time.monotonic() - self._activity >= U.IDLE_BEFORE_RESTART_S
             if idle and not self.trainer.state["running"] and not self.llm_installing:
                 self._update_apply(manual=False)
-            return
-        if up.need_pub():
-            self._bg(up.fetch_pub, self._on_pub_ready, lambda e: log.warning("общая модель: %s", e))
-        elif up.need_lm():
-            self._bg(up.fetch_lm, self._on_lm_ready, lambda e: log.warning("языковая модель: %s", e))
+
+    def _on_pub_fail(self, e):
+        log.warning("общая модель: %s", e)
+        if not self.updater.state.get("pub_enabled_once") and not self._pub_fail_told:
+            self._pub_fail_told = True  # один раз за запуск; дальше повторяем молча
+            self._notify("Общая модель не скачалась, повторю через 10 минут. Пока подсказок мало. " + str(e)[:120])
 
     def _update_check_now(self) -> bool:
         if self.updater.busy:
@@ -2274,8 +2720,8 @@ class App:
 
     def _update_apply(self, manual: bool = True) -> bool:
         """Поставить новую версию и перезапуститься (кнопка, трей или автообновление в простое)."""
-        if self.updater.busy:
-            return False
+        if self.updater.busy or self._morph_busy:
+            return False  # модуль для опечаток ставится в то же окружение: два pip сразу мешают друг другу
         log.info("ставлю обновление")
         self._bg(self.updater.apply, lambda st: self._update_restart(st, manual),
                  lambda e: self._notify("Обновление не удалось: " + str(e)[:150]))
@@ -2299,6 +2745,7 @@ class App:
         log.info("языковая модель скачана: %s", home)
         lm._loaded.clear()
         self._apply_predictor_cfg()
+        self._update_at = 0.0  # следующий шаг (проверка версии) — без минутной паузы
 
     def _on_pub_ready(self, path):
         """Общая модель скачана: один раз включить (дальше выключатель в трее и панели — за пользователем)."""
@@ -2308,7 +2755,8 @@ class App:
             self.updater.save()
             if not self.cfg.pub_fallback:
                 self._toggle_pub()
-                self._notify("Общая модель установлена: подсказок станет больше")
+            self._notify("Общая модель установлена: подсказок станет больше")
+        self._update_at = 0.0  # следом языковая модель, без минутной паузы
         self._sync_pub()  # уже включена (была полная) — перейти на скачанную ужатую
         self._refresh_tray()
 
@@ -2404,7 +2852,7 @@ class App:
             M("Отменить переобучение", lambda: self.trainer.cancel(), visible=running),
             SEP,
             M("Папка данных", lambda: os.startfile(C.DATA_DIR)),
-            M("Выход", put(lambda: self.root.quit())),
+            M("Выход", self._request_exit),
         )
         self._icon_state = self._tray_state()
         self.tray = pystray.Icon("halfword", self._icons[self._icon_state], "Halfword: подсказки при наборе", menu)
@@ -2417,7 +2865,34 @@ class App:
         if self.panel:
             webbrowser.open(self.panel.url + ("#" + tab if tab else ""))
 
+    def _request_exit(self):
+        """«Выход» из трея (поток трея): просим главный цикл, а если он висит, завершаем процесс сами."""
+        self.cmds.put(self.root.quit)
+        threading.Thread(target=self._exit_guard, daemon=True, name="exit-guard").start()
+
+    def _exit_guard(self):
+        if self._stopping.wait(EXIT_WAIT_S) and self._stopped.wait(SHUTDOWN_WAIT_S):
+            return
+        # модель и статистику отсюда не сохраняем: главный поток мог зависнуть посреди записи; теряется набранное
+        # после последнего автосохранения (SAVE_EVERY_S). llama-server закроется сам (Job Object)
+        try:
+            t = threading.Thread(target=self._exit_clean, daemon=True, name="exit-clean")
+            t.start()
+            t.join(EXIT_CLEAN_S)
+        finally:
+            os._exit(1)
+
+    def _exit_clean(self):
+        try:
+            log.error("главный поток не отвечает, завершаю процесс принудительно\n%s", main_stack())
+            if self.tray:
+                self.tray.visible = False  # иначе мёртвая иконка висит, пока на неё не наведут мышь
+            self.trainer.cancel()
+        except Exception:
+            log.exception("принудительный выход")
+
     def _shutdown(self):
+        self._stopping.set()
         if self.panel:
             self.panel.stop()
         self.trainer.cancel()  # дочерний процесс обучения не должен пережить приложение
@@ -2428,16 +2903,31 @@ class App:
         if self.tray:
             self.tray.stop()
         log.info("остановлено")
+        self._stopped.set()
 
 
 def main():
-    setup_logging()
+    try:
+        setup_logging()
+    except OSError as e:  # папка только для чтения (Program Files), диск полон
+        if startup.windowed():
+            startup.message(f"Halfword не может писать в папку данных:\n{C.DATA_DIR}\n\n{e}\n\n"
+                            "Перенесите папку программы туда, где у вас есть права, например в папку пользователя, "
+                            "и запустите install.bat оттуда.")
+        raise
     if not single_instance():
         log.info("уже запущено")
+        if startup.windowed():  # щёлкнули ярлык второй раз
+            startup.message("Halfword уже работает. Его иконка в трее, у часов; если не видно, нажмите стрелку "
+                            "рядом с часами.", error=False)
         return
     set_dpi_aware()
     try:
+        startup.fix_tcl()
         App().run()
-    except Exception:
+    except Exception as e:
         log.exception("упало")  # под pythonw иначе ошибку не увидеть
+        ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(single_instance.handle))  # окно не мешает запустить снова
+        if startup.windowed():
+            startup.message(startup.crash_text(e, C.DATA_DIR / "halfword.log"))
         raise

@@ -1,8 +1,11 @@
 """Автоисправление опечаток: исправитель по типам опечаток, что он не трогает, автозамена на разделителе в App
 с отменой Backspace и испытательный срок новых слов в UserModel. Слова выдуманные или общеупотребительные."""
+import copy
 import difflib
 import json
+import queue
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +18,7 @@ from halfword import evaluate_autocorrect as EA
 from halfword import noise
 from halfword import typo
 from halfword import winhook as W
+from halfword.layout import LayoutDetector
 from halfword.model import TRIAL_WEIGHT, BaseModel, Predictor, UserModel
 from tests.test_app_usage import make_app, test_cfg
 
@@ -104,6 +108,39 @@ class LeaveAloneTest(unittest.TestCase):
         fx = c.correct("прыиыет", [])
         self.assertFalse(fx and fx.word)
         self.assertEqual(corrector().correct("прыиыет", []).word, "привет")
+
+
+class CarefulTest(unittest.TestCase):
+    """Осторожный режим: явная опечатка исправляется, имена, латиница, редкие формы и неясное остаются."""
+
+    def fix(self, word, ctx=(), start=None, is_word=None):
+        c = corrector()
+        with mock.patch.object(c, "p", AC.careful()), mock.patch.object(c, "is_word", is_word):
+            fx = c.correct(word, list(ctx), start)
+        return fx.word if fx and fx.word else None
+
+    def test_clear_typos_fixed(self):
+        for bad, ctx, good in (("напсиал", ["он"], "написал"), ("спасибл", [], "спасибо"), ("сегоддня", ["я"], "сегодня"),
+                               ("Сегоддня", [], "Сегодня")):
+            with self.subTest(bad):
+                self.assertEqual(self.fix(bad, ctx), good)
+
+    def test_left_alone(self):
+        for why, bad, ctx in (("имя в середине", "Напсиал", ["он"]), ("латиница", "compter", ["my"]),
+                              ("короткое", "нп", ["он", "был"]), ("неясно, какое слово", "учть", ["надо"])):
+            with self.subTest(why):
+                self.assertIsNone(self.fix(bad, ctx))
+        self.assertEqual(corrector().correct("compter", ["my"]).word, "computer")  # обычный режим прежний
+
+    def test_rare_form_from_morph_dictionary(self):
+        self.assertIsNone(self.fix("напсиал", ["он"], is_word=lambda w: w == "напсиал"))
+
+    def test_sentence_start_needs_more(self):
+        fx = corrector().correct("Напсиал", [], True)
+        with mock.patch.object(corrector(), "p", AC.careful()) as p:
+            p.start_margin = fx.score + 1
+            self.assertEqual(corrector().correct("Напсиал", [], True).word, "")
+            self.assertEqual(corrector().correct("напсиал", [], True).word, "написал")
 
 
 class HelpersTest(unittest.TestCase):
@@ -265,12 +302,228 @@ class AppTypoTest(unittest.TestCase):
         self.type_(" напсиал ")
         self.assertTrue(self.field.text.endswith(" напсиал "))
 
+    def test_undo_in_unknown_field_leaves_nothing_on_disk(self):
+        """Не удалось узнать, пароль ли это: слово не учится и не пишется в config.json, но исправлять его перестаём."""
+        self.me.caret.is_password = lambda h: None
+        user = self.me.predictor.user
+        user.trial["напсиал"] = ["2026-01-01"]
+        for _ in range(2):
+            self.type_(" он напсиал ")
+            self.assertTrue(self.me.unsure)
+            self.assertTrue(self.field.text.endswith("он написал "))
+            self.me._handle("layout_undo")
+            self.me._handle("layout_undo")
+            self.assertTrue(self.field.text.endswith("он напсиал"))
+            self.assertEqual((self.me.cfg.typo_never, self.saved), ([], []))
+            self.assertFalse(C.LAYOUT_STATE_FILE.exists())
+            self.assertIn("напсиал", user.trial)
+            self.assertEqual(dict(user.uni), {})
+        self.type_(" напсиал ")
+        self.assertTrue(self.field.text.endswith(" напсиал "))
+
     def test_off_mode_and_known_word(self):
         self.type_("он написал ")
         self.assertEqual(self.field.text, "он написал ")
         self.me.cfg.typo_mode = "off"
         self.type_("напсиал ")
         self.assertTrue(self.field.text.endswith("напсиал "))
+
+    def careful(self):
+        """Режим переключён в настройках: пороги исправителя меняются на ходу."""
+        c = self.me.corrector
+        self.addCleanup(setattr, c, "p", c.p)
+        self.addCleanup(setattr, c, "is_word", c.is_word)
+        c.is_word = lambda w: False  # морфословарь есть, но этих слов не знает
+        self.me.cfg.typo_mode = "careful"
+        self.me._typo_params()
+
+    def test_careful_mode_fixes_clear_typo_with_undo(self):
+        self.careful()
+        self.type_("он напсиал ")
+        self.assertEqual(self.field.text, "он написал ")
+        self.me._handle("layout_undo")
+        self.me._handle("layout_undo")
+        self.assertEqual(self.field.text, "он напсиал")
+
+    def test_careful_mode_leaves_names_and_latin(self):
+        self.careful()
+        self.type_("он Напсиал compter ")
+        self.assertEqual(self.field.text, "он Напсиал compter ")
+        self.assertFalse(self.me.shared.undo_armed)
+
+    def test_careful_leaves_word_typed_in_other_layout(self):
+        """«вкшму» это «drive» на русской раскладке: на плашке ⇄, на «вашему» слово не меняется."""
+        self.careful()
+        self.me.cfg.layout_mode = "suggest"
+        self.assertEqual(self.me.corrector.correct("вкшму", ["надо"]).word, "вашему")
+        self.me.layout = LayoutDetector(*typo.default_lexicons())
+        self.type_("надо вкшму ")
+        self.assertEqual(self.field.text, "надо вкшму ")
+
+    def other_layout(self):
+        """Режим «все похожие»: слово «мшуцы» это «views» на русской раскладке, исправитель видит в нём «мышцы»."""
+        self.me.cfg.layout_mode, self.me.cfg.learn = "suggest", False
+        self.me.layout = LayoutDetector(*typo.default_lexicons())
+        self.assertEqual(self.me.corrector.correct("мшуцы", ["надо"]).word, "мышцы")
+
+    def test_word_typed_in_other_layout_is_left(self):
+        self.other_layout()
+        self.type_("надо мшуцы ")
+        self.assertEqual(self.field.text, "надо мшуцы ")
+        self.type_("и надо мшуцы")
+        self.me._handle("enter_fix")
+        self.assertTrue(self.field.text.endswith("и надо мшуцы"))
+
+    def test_word_typed_in_other_layout_is_left_by_phrase_check(self):
+        self.other_layout()
+        self.me.cfg.typo_phrase = True
+        with mock.patch.object(A.phrase, "rescore", side_effect=AssertionError):
+            self.type_("надо мшуцы.")
+        self.assertEqual(self.field.text, "надо мшуцы.")
+
+    def test_phrase_check_skips_other_layout_word_without_a_fix(self):
+        """Исправитель промолчал (на другой раскладке это частое слово): соседей по такому слову не меняем."""
+        self.other_layout()
+        self.me.cfg.typo_phrase = True
+        fx = self.me.corrector.correct("црфе", ["надо"])
+        self.assertFalse(fx is not None and fx.word)
+        with mock.patch.object(A.phrase, "rescore", return_value=[]) as rescore:
+            self.type_("надо црфе.")
+            rescore.assert_not_called()
+            self.type_(" надо дом.")
+            rescore.assert_called()
+
+    def test_plain_typo_is_still_fixed_with_layout_detector(self):
+        self.other_layout()
+        self.type_("он напсиал ")
+        self.assertEqual(self.field.text, "он написал ")
+
+    def test_careful_missing_space_only_after_comma(self):
+        self.careful()
+        self.type_("вот дом,письмо ")
+        self.assertEqual(self.field.text, "вот дом, письмо ")
+        self.type_("и дом.письмо ")
+        self.assertTrue(self.field.text.endswith("и дом.письмо "))
+
+    def test_careful_ignores_phrase_setting(self):
+        self.careful()
+        self.me.cfg.typo_phrase = True
+        with mock.patch.object(A.phrase, "rescore", side_effect=AssertionError):
+            self.type_("он написал письмо. ")
+
+    def test_careful_needs_morph_dictionary(self):
+        """Без pymorphy3 осторожный режим молчит: редкие формы отличить от опечаток нечем."""
+        self.careful()
+        self.me.corrector.is_word = None
+        self.me._typo_params()
+        self.assertIsNone(self.me.corrector)
+        self.me.layout, self.me._typo_loading = SimpleNamespace(), False
+        with mock.patch("halfword.morph.available", return_value=False), self.assertLogs(A.log, "WARNING"):
+            self.me._init_typo()
+        self.assertFalse(self.me._typo_loading)
+        self.type_("он напсиал ")
+        self.assertEqual(self.field.text, "он напсиал ")
+
+    def no_morph(self, install):
+        """Осторожный режим в окружении без pymorphy3; install — что делает установка (вместо pip)."""
+        self.careful()
+        self.me.corrector.is_word = None
+        self.me._typo_params()
+        keys = SimpleNamespace(convert=lambda w, to_en: w)
+        self.me.layout, self.me._typo_loading = SimpleNamespace(
+            ru=None, en=None, keys=keys, detect=lambda text: None), False
+        self.me.pair = SimpleNamespace(ok=True)
+        self.me.cmds = queue.Queue()
+        self.there = False
+        self.calls = 0
+
+        def build(*a, **kw):  # своя копия: общий исправитель тестов не трогаем
+            c = copy.copy(corrector())
+            idx = c.index()
+            c.is_word, c.index = kw["is_word"], lambda *a: idx
+            return c
+
+        def run():
+            self.calls += 1
+            install()
+        self.me.updater = SimpleNamespace(install_morph=run)
+        for p in (mock.patch("halfword.morph.available", lambda: self.there), mock.patch("halfword.morph.refresh", lambda: None),
+                  mock.patch("halfword.morph.is_word", lambda w: False),
+                  mock.patch.object(AC, "Corrector", build)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_missing_morph_is_installed_and_mode_starts_working(self):
+        """Обновившийся человек выбрал осторожный режим: модуль ставится сам, исправление включается без перезапуска."""
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.no_morph(lambda: (gate.wait(5), setattr(self, "there", True)))
+        self.assertEqual(self.me.typo_status(), "no_module")
+        self.me._init_typo()
+        self.assertEqual(self.me.typo_status(), "installing")
+        self.assertFalse(self.me._install_morph())  # второй раз параллельно не ставится
+        gate.set()
+        self.me.cmds.get(timeout=5)()
+        self.assertEqual(self.me.typo_status(), "loading")
+        self.me.cmds.get(timeout=5)()
+        self.assertEqual((self.me.typo_status(), self.calls), ("on", 1))
+        self.type_("он напсиал ")
+        self.assertEqual(self.field.text, "он написал ")
+
+    def test_failed_install_is_shown_and_not_repeated_by_itself(self):
+        def fail():
+            raise A.U.UpdateError("нет сети")
+        self.no_morph(fail)
+        self.me._init_typo()
+        self.me.cmds.get(timeout=5)()
+        self.assertEqual((self.me.typo_status(), self.me._morph_error), ("failed", "нет сети"))
+        self.me._init_typo()  # сохранили любую настройку: сам больше не пробует
+        self.assertEqual(self.calls, 1)
+        self.assertTrue(self.me._install_morph())  # кнопка в панели
+        self.me.cmds.get(timeout=5)()
+        self.assertEqual(self.calls, 2)
+
+    def test_module_is_not_installed_for_other_modes(self):
+        self.no_morph(lambda: None)
+        for mode in ("off", "auto"):
+            self.me.cfg.typo_mode = mode
+            self.me._init_typo()
+        self.me.cmds.get(timeout=5)()  # дождаться загрузки, пока подмены на месте
+        self.assertEqual((self.calls, self.me.typo_status()), (0, "on"))
+
+    def test_module_install_and_update_do_not_overlap(self):
+        """Оба пишут в одно окружение: обновление ждёт установку модуля, установка не начинается посреди обновления."""
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.no_morph(lambda: gate.wait(5))
+        applied = []
+        up = self.me.updater
+        up.busy, up.apply = "updating", lambda: applied.append(1) or {}
+        self.assertFalse(self.me._install_morph())
+        up.busy = ""
+        self.assertTrue(self.me._install_morph())
+        self.assertFalse(self.me._update_apply())
+        self.assertEqual(applied, [])
+        gate.set()
+        self.me.cmds.get(timeout=5)()
+
+    def test_refresh_forgets_answers_given_without_the_module(self):
+        from halfword import morph, phrase
+        caches = (morph.parses, morph.compat, morph.is_word, phrase.forms)
+        self.addCleanup(morph.refresh)
+        morph.refresh()
+        with mock.patch.object(morph, "available", return_value=False):
+            morph.compat("синий", "лес"), morph.is_word("лес"), phrase.forms("лес")
+        self.assertTrue(all(c.cache_info().currsize for c in caches))
+        morph.refresh()
+        self.assertEqual([c.cache_info().currsize for c in caches], [0] * 4)
+
+    def test_mode_switch_changes_thresholds(self):
+        self.careful()
+        self.assertEqual(self.me.corrector.p, AC.careful())
+        self.me.cfg.typo_mode = "auto"
+        self.me._typo_params()
+        self.assertEqual(self.me.corrector.p, AC.Params())
 
     def test_notepad_insert_paced(self):
         """Блокнот: Backspace стирания с паузами и пауза перед вставкой, буквы с паузой 15 мс (иначе WinUI путает
@@ -350,6 +603,142 @@ class AppTypoTest(unittest.TestCase):
         self.type_("и напсиал ")
         self.assertEqual(self.field.text, "он написал и напсиал ")
 
+    def terminal(self):
+        """Окно терминала: UIA отдаёт строку без пробела в конце."""
+        self.me.exe = "windowsterminal.exe"
+        self.me.cfg.layout_auto_off = []
+        self.me.caret = SimpleNamespace(is_password=lambda h: False, text_after_caret=lambda n=1: "",
+                                        text_before_caret=lambda n=200: ("❯ " + self.field.text).rstrip(" ")[-n:])
+
+    def test_terminal_reset_after_space_keeps_words_apart(self):
+        self.terminal()
+        self.type_("он ")
+        self.me._handle("reset", "ctrl-bs")     # буфер забыт, в поле «он » с невидимым пробелом
+        self.me._handle("char", "н")            # поле букву ещё не показало
+        self.me._sync_field()
+        self.assertNotIn("онн", self.me.buf)
+        self.field.text += "н"
+        self.type_("апсиал ")
+        self.assertEqual(self.field.text, "он написал ")
+        self.assertEqual(self.me.predictor.user.uni.get("оннапсиал", 0), 0)
+
+    def test_terminal_glued_buffer_fixed_from_field(self):
+        self.terminal()
+        self.type_("вот он")
+        self.field.text = "вот он "             # пробел есть в поле, но не в буфере
+        self.type_("напсиал ")
+        self.assertEqual(self.field.text, "вот он написал ")
+        self.assertTrue(self.me.buf.endswith("вот он написал "))
+        self.assertEqual(self.me.predictor.user.uni.get("оннапсиал", 0), 0)
+
+    def test_same_word_typed_again_is_refusal(self):
+        self.type_("он напсиал ")
+        self.assertEqual(self.field.text, "он написал ")
+        for _ in range(len("написал ")):
+            self.field.text = self.field.text[:-1]
+            self.me.undo = None
+            self.me._handle("bs")
+        self.type_("напсиал ")
+        self.assertEqual(self.field.text, "он напсиал ")
+        self.assertNotIn("напсиал", self.me.predictor.user.trial)
+        self.assertGreaterEqual(self.me.predictor.user.uni.get("напсиал", 0), 1.0)
+
+    def _erase(self, n):
+        self.me.undo = None
+        for _ in range(n):
+            self.field.text = self.field.text[:-1]
+            self.me._handle("bs")
+
+    def test_same_typo_in_next_message_or_sentence_is_fixed(self):
+        """Исправленное осталось на месте, ту же опечатку сделали дальше: это не отказ от исправления."""
+        for mode in ("auto", "careful"):
+            for typo, right in (("Елси", "Если"), ("он напсиал", "он написал")):
+                with self.subTest(mode=mode, typo=typo, after="enter"):
+                    self.setUp()
+                    if mode == "careful":
+                        self.careful()
+                    self.type_(typo + " успею")
+                    self.me._handle("enter")
+                    self.field.text = ""
+                    self.type_(typo + " ")
+                    self.assertEqual(self.field.text, right + " ")
+            with self.subTest(mode=mode, after="dot"):
+                self.setUp()
+                if mode == "careful":
+                    self.careful()
+                self.type_("Елси успею. Елси ")
+                self.assertEqual(self.field.text, "Если успею. Если ")
+
+    def test_erased_and_typed_again_is_refusal_in_any_way(self):
+        with self.subTest("стёрли часть слова"):
+            self.type_("Елси ")
+            self._erase(4)
+            self.type_("лси ")
+            self.assertEqual(self.field.text, "Елси ")
+        with self.subTest("стёрли и следующее слово"):
+            self.setUp()
+            self.type_("Елси успею")
+            self._erase(len("Если успею"))
+            self.type_("Елси ")
+            self.assertEqual(self.field.text, "Елси ")
+        with self.subTest("Ctrl+Backspace"):
+            self.setUp()
+            self.type_("Елси ")
+            self.me._handle("reset", "ctrl-bs")
+            self.field.text = ""
+            self.type_("Елси ")
+            self.assertEqual(self.field.text, "Елси ")
+
+    def test_same_typo_in_other_window_is_fixed(self):
+        self.type_("Елси ")
+        self.field.text = ""
+        with mock.patch.object(A, "user32", SimpleNamespace(GetForegroundWindow=lambda: 4321)):
+            self.type_("Елси ")
+        self.assertEqual(self.field.text, "Если ")
+
+    def test_field_resync_is_not_erasing(self):
+        """Буфер перечитан из поля, исправленное стоит на месте: повтор дальше не отказ, а стёртое и набранное отказ."""
+        for erase, want in ((False, "Если успею. Если "), (True, "Елси ")):
+            with self.subTest(erase=erase):
+                self.setUp()
+                self.type_("Елси успею. ")
+                self.me._reset_buf("ну вот. " + self.me.buf)
+                if erase:
+                    self._erase(len("Если успею. "))
+                self.type_("Елси ")
+                self.assertEqual(self.field.text, want)
+
+    def test_field_resync_without_fixed_word_allows_refusal(self):
+        """Из поля пришёл короткий кусок, исправленного слова в нём нет: где оно, неизвестно."""
+        self.type_("Елси успею. ")
+        self.me._reset_buf("ею. ")
+        self.assertIsNone(self.me.typo_last[3])
+
+    def test_enter_remembers_undo_from_unknown_field(self):
+        self.me.unsure_state = {"typo_undo": {self.me._reject_key("typo напсиал"): 1}}
+        self.type_("он напсиал")
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "он напсиал")
+
+    def test_refusal_in_unknown_field_teaches_nothing(self):
+        """Не удалось узнать, пароль ли это: повторный набор исправление отменяет, но слово не учится."""
+        self.me.caret.is_password = lambda h: None
+        user = self.me.predictor.user
+        user.trial["елси"] = ["2026-01-01"]
+        self.type_("Елси ")
+        self._erase(5)
+        self.type_("Елси ")
+        self.assertEqual(self.field.text, "Елси ")
+        self.assertIn("елси", user.trial)
+        self.assertEqual(dict(user.uni), {})
+
+    def test_same_typo_in_other_place_or_later_is_fixed(self):
+        self.type_("он напсиал и напсиал ")
+        self.assertEqual(self.field.text, "он написал и написал ")
+        self.me.typo_last = ("напсиал", ("и", "он"), self.me.typo_last[2] - A.RETYPE_S - 1, None)
+        self.type_("и он напсиал ")
+        self.assertTrue(self.field.text.endswith("и он написал "))
+
     def test_split_glued_word_and_undo(self):
         lex = _MemLex({"тихо": 6.0, "в": 7.0, "доме": 5.5})
         lm = _FakeLM({("тихо",): {"в": -1.0, "доме": -8.0}, ("тихо", "в"): {"доме": -1.0}})
@@ -363,6 +752,287 @@ class AppTypoTest(unittest.TestCase):
         self.me._handle("layout_undo")
         self.assertEqual(self.field.text, "тихо вдоме")
         self.assertEqual(self.me.predictor.user.uni.get("в доме", 0), 0)
+
+
+    def test_enter_fixes_last_word_without_undo(self):
+        self.type_("он напсиал")
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "он написал")
+        self.assertEqual(self.me.buf, "он написал")
+        self.assertFalse(self.me.shared.undo_armed)
+        self.assertEqual(len(self.rows("accepted")), 1)
+        self.me._handle("enter")
+        self.assertEqual(self.me.predictor.user.uni.get("напсиал", 0), 0)
+        self.assertGreater(self.me.predictor.user.uni.get("написал", 0), 0)
+
+    def test_enter_keeps_undone_known_and_weak(self):
+        self.type_("он написал")
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "он написал")
+        self.type_(" напсиал ")
+        self.me._handle("layout_undo")
+        self.me._handle("layout_undo")
+        self.type_(" и напсиал")
+        before = self.field.text
+        self.me._handle("enter_fix")           # отменённое слово перед Enter не трогаем
+        self.assertEqual(self.field.text, before)
+        self.assertTrue(before.endswith("и напсиал"))
+
+    def test_enter_needs_bigger_gap(self):
+        self.type_("он напсиал")
+        with mock.patch.object(self.me.corrector.p, "enter_gap", 1000.0):
+            self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "он напсиал")
+
+    def test_enter_terminal_latin_untouched(self):
+        fix = AC.Fix(word="commit", typed="comimt", score=9.0, gap=9.0, cost=1.0, edits=1)
+        self.me.cfg.layout_auto_off = []
+        self.type_("git comimt")
+        with mock.patch.object(self.me.corrector, "correct", lambda *a: fix):
+            self.me.exe = "windowsterminal.exe"
+            self.me._handle("enter_fix")
+            self.assertEqual(self.field.text, "git comimt")
+            self.me.exe = "telegram.exe"
+            self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "git commit")
+
+    def test_enter_terminal_cyrillic_fixed(self):
+        self.me.cfg.layout_auto_off = []           # иначе автозамен в терминале нет совсем
+        self.type_("он напсиал")
+        self.me.exe = "windowsterminal.exe"
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "он написал")
+
+    def enter_kept(self, text="он напсиал"):
+        """Enter без исправления: текст поля и буфер прежние, в статистике замен нет."""
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, text)
+        self.assertEqual(self.me.buf, text)
+        self.assertEqual(self.rows("accepted"), [])
+
+    def test_enter_refused_by_settings_and_window(self):
+        self.type_("он напсиал")
+        me = self.me
+        for name, change in (("режим", mock.patch.object(me.cfg, "typo_mode", "off")),
+                             ("исправитель грузится", mock.patch.object(me, "corrector", None)),
+                             ("программа без автозамены", mock.patch.object(me.cfg, "layout_auto_off", [me.exe])),
+                             ("пароль", mock.patch.object(me, "password", True))):
+            with self.subTest(name), change:
+                self.enter_kept()
+        me._handle("enter_fix")                   # без отказов то же слово исправляется
+        self.assertEqual(self.field.text, "он написал")
+
+    def test_enter_refused_when_late_or_field_differs(self):
+        self.type_("он напсиал")
+        me = self.me
+        with self.subTest("сторож уже отпустил Enter"), mock.patch.object(me.shared, "gate_expired", True):
+            self.enter_kept()
+        with self.subTest("в окне набрано дальше"), mock.patch.object(me.shared, "passed_seq", 5):
+            self.enter_kept()
+        for field in ("он напсиалa", "совсем другое"):
+            with self.subTest(field), mock.patch.object(me.caret, "text_before_caret", lambda n, f=field: f):
+                self.enter_kept()
+        for field in ("Страница\nон напсиал", "Страница\nон напси"):   # поле совпадает или отстаёт
+            with self.subTest(field), mock.patch.object(me.caret, "text_before_caret", lambda n, f=field: f):
+                me._handle("enter_fix")
+                self.assertEqual(self.field.text, "он написал")
+            self.field.text = me.buf = "он напсиал"
+
+    def test_enter_refused_for_name_and_not_a_word(self):
+        for text in ("это Напсиал", "он написал", "путь/напсиал", "напсиал2", "он напсиал ", ""):
+            with self.subTest(text):
+                self.me._reset_buf()
+                self.field.text = ""
+                self.type_(text) if not text.endswith(" ") else None
+                if text.endswith(" "):
+                    self.field.text = self.me.buf = text
+                self.enter_kept(text)
+
+    def test_enter_second_time_leaves_sent_word(self):
+        """Прошлое сообщение ушло с опечаткой, поле пустое, снова Enter: слово из прошлой строки не печатается."""
+        self.type_("он напсиал")
+        self.me._handle("enter")
+        self.field.text = ""
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "")
+        self.type_(" ")                           # и пробел в начале новой строки его не исправляет
+        self.assertEqual(self.field.text, " ")
+
+    def test_enter_keeps_word_undone_at_comma_in_terminal(self):
+        """В терминале отмены на диск не считаются: слово, возвращённое у запятой, помним и без знака."""
+        self.me.cfg.learn, self.me.cfg.layout_auto_off = False, []
+        self.type_("и ")
+        self.me.exe = "windowsterminal.exe"
+        self.type_("он напсиал,")
+        self.assertEqual(self.field.text, "и он написал,")
+        self.me._handle("layout_undo")
+        self.me._handle("layout_undo")
+        self.assertEqual(self.field.text, "и он напсиал")
+        self.type_(" и напсиал")
+        self.me._handle("enter_fix")
+        self.assertEqual(self.field.text, "и он напсиал и напсиал")
+
+    def test_enter_keeps_word_undone_before_restart(self):
+        self.me.layout_state = {"typo_undo": {self.me._reject_key("typo напсиал"): 1}}
+        self.type_("он напсиал")
+        self.enter_kept()
+
+    def test_enter_inside_word_untouched(self):
+        """Курсор поставлен внутрь слова: перед ним только начало, исправлять его нельзя."""
+        me = self.me
+        self.type_("он напсиал")
+        me.caret.text_after_caret = lambda n=1: "и"
+        me._handle("reset", "nav")
+        me.need_check, me.buf = False, "он напсиал"
+        self.enter_kept()
+        for after in ("", " и", "\n", "\xa0", ".", None):
+            with self.subTest(after):
+                self.field.text = me.buf = "он напсиал"
+                me.caret.text_after_caret = lambda n=1, a=after: a
+                me._handle("enter_fix")
+                self.assertEqual(self.field.text, "он написал")
+
+    def test_enter_wrong_layout_word_left_to_layout(self):
+        """Автозамена раскладки выключена: слово в чужой раскладке не опечатка, хоть и похоже на другое слово."""
+        fix = AC.Fix(word="cheryl", typed="ctreyl", score=9.0, gap=9.0, cost=1.0, edits=1)
+        me = self.me
+        self.type_("ctreyl")
+        me.pair, me.layout_floor = None, 0
+        with mock.patch.object(me.corrector, "correct", lambda *a: fix):
+            for mode in ("suggest", "off"):
+                me.cfg.layout_mode = mode
+                me.layout = SimpleNamespace(detect_end=lambda text: SimpleNamespace(auto=True))
+                self.enter_kept("ctreyl")
+            me.layout = SimpleNamespace(detect_end=lambda text: None)
+            me._handle("enter_fix")
+        self.assertEqual(self.field.text, "cheryl")
+
+    def test_enter_released_by_watchdog_during_decision(self):
+        """Сторож гейта срабатывает между проверкой и стиранием: Enter уходит один раз и после замены."""
+        me, sent = self.me, []
+
+        def enter(vk, *a):
+            sent.append(self.field.text)
+            self.field.text = ""
+
+        hook = W.Hook(A.queue.Queue(), me.shared)
+        self.type_("он напсиал")
+        dogs = []
+
+        def hide():
+            t = threading.Thread(target=hook._gate_timeout, args=(me.shared.gate_seq,), daemon=True)
+            t.start()
+            t.join(0.2)
+            dogs.append(t)
+
+        with mock.patch.object(W, "send_key_shifted", enter), mock.patch.object(hook, "_watch_gate", lambda seq: None), \
+                mock.patch.object(me.overlay, "hide", hide):
+            me.hook = hook
+            self.assertTrue(hook._gate_enter(W.KBDLLHOOKSTRUCT(vkCode=W.VK_RETURN), False))
+            me.shared.handling_seq = me.shared.gate_seq
+            me._handle("enter_fix")
+            hook.release_held()
+            for t in dogs:
+                t.join(5)
+        self.assertEqual(sent, ["он написал"])
+        self.assertEqual(self.field.text, "")
+        self.assertFalse(me.shared.inserting or me.shared.gated or me.shared.typing)
+
+    def phrase_app(self, exe="telegram.exe"):
+        lex = _MemLex({"мы": 6.5, "купили": 5.0, "лом": 4.0, "дом": 5.5, "у": 6.8, "реки": 5.0})
+        lm = _FakeLM({("мы", "купили"): {"лом": -7.0, "дом": -6.5}, ("мы", "купили", "лом"): {"у": -9.0, "реки": -20.0},
+                      ("мы", "купили", "лом", "у"): {"реки": -16.0},
+                      ("мы", "купили", "дом"): {"у": -1.0}, ("мы", "купили", "дом", "у"): {"реки": -2.0}})
+        self.me._set_corrector(AC.Corrector([lex], lm=lm, params=AC.Params(split_ctx=False)))
+        self.me.corrector.context_cands = None
+        self.me.exe = exe
+        self.me.cfg.typo_phrase = True
+
+    def test_phrase_fixes_real_word_at_period_and_undo(self):
+        """Настоящее слово заменяется на точке по словам справа; отмена возвращает всю фразу и ничему не учит."""
+        self.phrase_app()
+        self.type_("Мы купили лом у реки")
+        self.assertEqual(self.field.text, "Мы купили лом у реки")
+        with mock.patch.object(A.phrase, "forms", lambda w: ()):
+            self.type_(".")
+            self.assertEqual(self.field.text, "Мы купили дом у реки.")
+            self.assertEqual(self.me.buf, self.field.text)
+            self.me._handle("layout_undo")
+            self.me._handle("layout_undo")
+            self.assertEqual(self.field.text, "Мы купили лом у реки")
+            self.assertEqual(len(self.rows("undone")), 1)
+            self.assertEqual(self.me.cfg.typo_never, [])
+            self.type_(".")
+        self.assertEqual(self.field.text, "Мы купили лом у реки.")
+
+    def test_phrase_off_and_late(self):
+        self.phrase_app()
+        with mock.patch.object(A.phrase, "forms", lambda w: ()):
+            self.me.cfg.typo_phrase = False
+            self.type_("Мы купили лом у реки.")
+            self.assertEqual(self.field.text, "Мы купили лом у реки.")
+            self.me.cfg.typo_phrase = True
+            with mock.patch.object(A, "PHRASE_MS", 0):
+                self.type_(" Мы купили лом у реки.")
+        self.assertTrue(self.field.text.endswith(" Мы купили лом у реки."))
+
+    def test_missed_space_after_comma(self):
+        self.type_("он написал,письмо ")
+        self.assertEqual(self.field.text, "он написал, письмо ")
+        self.assertEqual(self.me.buf, self.field.text)
+        self.me._handle("layout_undo")
+        self.me._handle("layout_undo")
+        self.assertEqual(self.field.text, "он написал,письмо")
+        self.assertEqual(self.me.cfg.typo_never, [])
+        self.type_(" ")
+        self.assertEqual(self.field.text, "он написал,письмо ")
+
+    def test_missed_space_and_typo(self):
+        self.type_("он пришел,напсиал ")
+        self.assertEqual(self.field.text, "он пришел, написал ")
+
+
+class RespaceTest(unittest.TestCase):
+    """Пробел, который буфер потерял, а поле показывает."""
+
+    def test_returns_lost_space(self):
+        self.assertEqual(A.respace("рыжий котспит ", "❯ рыжий кот спит"), "рыжий кот спит ")
+        self.assertEqual(A.respace("рыжийкотспит", "рыжий кот спит"), "рыжий кот спит")
+
+    def test_field_lags_or_runs_ahead(self):
+        self.assertEqual(A.respace("рыжий котспит", "рыжий кот сп"), "рыжий кот спит")
+        self.assertEqual(A.respace("рыжий котсп", "рыжий кот спит"), "рыжий кот сп")
+
+    def test_untouched(self):
+        for buf, field in [("рыжий кот ", "рыжий кот"),           # пробел в конце терминал не отдаёт
+                           ("длинноеслово", "длинное\n  слово"),   # перенос строки, а не пробел
+                           ("котик", "другой текст"),
+                           ("да", "д а"),                          # совпало слишком мало букв
+                           ("", "кот"), ("кот", "")]:
+            self.assertEqual(A.respace(buf, field), buf)
+
+
+class OtherLayoutTest(unittest.TestCase):
+    def test_frequent_word_in_other_layout_left_alone(self):
+        """Набрано не в той раскладке: буквы исправлять нельзя, даже если рядом есть похожее слово."""
+        c = AC.Corrector([_MemLex({"црфт": 0.0, "црф": 5.0, "молоко": 5.0, "what": 6.5})], params=AC.Params(index_zipf=3.0))
+        self.assertEqual(c.correct("црфе", []).word, "црф")
+        c.other = lambda w: {"црфе": "what"}.get(w, "")
+        self.assertTrue(c.other_layout("црфе"))
+        self.assertIsNone(c.correct("црфе", []))
+        self.assertFalse(c.other_layout("млоко"))
+        self.assertEqual(c.correct("млоко", []).word, "молоко")
+
+
+class GluedWordTest(unittest.TestCase):
+    def test_glued(self):
+        self.assertEqual(AC.glued_word("вот дом,кошка"), ("кошка", ["вот", "дом"], False))
+        self.assertEqual(AC.glued_word("вот дом.Кошка"), ("Кошка", [], True))
+        self.assertEqual(AC.glued_word("да,я")[0], "я")
+
+    def test_not_glued(self):
+        for s in ("т.е", "и т.д", "пример.рф", "site.com", "1,5", "а,б", "дом, кошка", "print,file", "путь/дом,кошка"):
+            self.assertIsNone(AC.glued_word(s), s)
 
 
 class _FakeCorrector:

@@ -355,6 +355,8 @@ class ApiTest(PanelBase):
         self.assertTrue(self.req("GET", "/api/status")[1]["exe_blocked"])
         js = self.req("POST", "/api/blacklist/exe", {"exe": "notepad.exe", "on": False})[1]
         self.assertEqual((js["blacklist"], self.app.blocked), (["a.exe"], False))
+        js = self.req("POST", "/api/blacklist/exe", {"exe": "Notepad.exe.old", "on": True})[1]  # обновляется на ходу
+        self.assertEqual(js["blacklist"], ["a.exe", "notepad.exe"])
         self.assertEqual(self.req("POST", "/api/blacklist/exe", {"exe": "x.exe"})[0], 400)
         self.assertEqual(self.req("POST", "/api/blacklist/exe", {"exe": "a/b", "on": True})[0], 400)
 
@@ -400,6 +402,42 @@ class ApiTest(PanelBase):
         self.assertIsNone(js["suggestion"])
         self.assertIn("ниже порога", js["explain"]["why"])
         self.assertAlmostEqual(js["explain"]["need"], 0.99 + 2 * self.app.predictor.short_penalty)
+
+    def test_sandbox_explain_newcomer(self):
+        """Своих текстов нет: причина и порог от решающей модели новой установки, варианты из общей модели."""
+        from tests.test_fresh_rerank import newcomer
+        ask = lambda text: self.req("POST", "/api/sandbox", {"text": text})[1]
+        self.app.predictor = newcomer({4: 0.41})
+        js = ask("Привет, ка")
+        self.assertEqual((js["suggestion"]["level"], round(js["explain"]["need"], 2)), ("rr", 0.40))
+        self.assertTrue(js["top"])
+        self.app.predictor = newcomer({4: 0.30})
+        js = ask("Привет, ка")
+        self.assertIsNone(js["suggestion"])
+        self.assertIn("30% ниже порога 40%", js["explain"]["why"])
+        self.app.predictor = newcomer({2: 0.99})
+        self.assertIn("короче минимальной", ask("Привет, каза")["explain"]["why"])
+        self.assertIn("уже дописано", ask("Привет, казань")["explain"]["why"])
+        self.assertIn("не знает", ask("Щъщъ")["explain"]["why"])
+
+    def test_sandbox_explain_rare_beginning(self):
+        """Мало известных слов с таким началом: названа уверенность с поправкой, а не "короткая подсказка"."""
+        self.app.predictor.ev_prior = 1000.0
+        self.app.predictor.stem_cover = 1.01
+        e = self.req("POST", "/api/sandbox", {"text": "Привет, как де"})[1]["explain"]
+        self.assertLess(e["conf"], e["need"])
+        self.assertIn("ниже порога", e["why"])
+
+    def test_sandbox_explain_shared_model(self):
+        """Своя модель слова не знает: причину называет общая, со своим порогом."""
+        p = self.app.predictor
+        p.pub = Predictor(BaseModel.train(["Синяя лодка. Синий лес. Синее море."] * 3), p.user)
+        p.pub.ev_prior, p.pub.min_conf_word, p.pub.stem_cover = 0.0, 0.97, 1.01
+        js = self.req("POST", "/api/sandbox", {"text": "Там был сини"})[1]
+        self.assertIsNone(js["suggestion"])
+        self.assertIn("общая", js["explain"]["why"])
+        self.assertAlmostEqual(js["explain"]["need"], 0.97)
+        self.assertTrue(js["top"])
 
     def test_sandbox_llm(self):
         self.app.llm.ready = False
@@ -683,9 +721,26 @@ class LayoutPanelTest(PanelBase):
         walk(js)
         self.assertTrue({s for s in strs if not s[:4].isdigit()} <= allowed, strs)
 
+    def test_typo_state_is_real_not_configured(self):
+        """Режим включён, а модуля нет: панель говорит об этом, а кнопка запускает установку."""
+        self.app.cfg.typo_mode = "careful"
+        self.app.typo_status, self.app._morph_error = lambda: "failed", "нет сети"
+        self.app._install_morph = lambda: self.app.calls.append("install")
+        want = {"mode": "careful", "state": "failed", "error": "нет сети"}
+        self.assertEqual(self.req("GET", "/api/status")[1]["typo"], want)
+        got = self.req("GET", "/api/typo")[1]
+        self.assertEqual({k: got.get(k) for k in want}, want)
+        self.assertEqual(self.req("POST", "/api/typo/install", {})[0], 200)
+        self.assertIn("install", self.app.calls)
+        self.app.typo_status = lambda: "loading"  # выбран другой режим: старая ошибка установки к нему не относится
+        self.assertIsNone(self.req("GET", "/api/status")[1]["typo"]["error"])
+
     def test_typo_mode_setting(self):
         spec = panel.SETTINGS_BY_KEY["typo_mode"]
         self.assertEqual(spec["choices"], list(C.TYPO_MODES))
+        self.assertEqual(set(spec["names"]), set(C.TYPO_MODES))
+        r = self.req("POST", "/api/settings", {"changes": {"typo_mode": "careful"}})[1]
+        self.assertEqual(r["applied"], {"typo_mode": "careful"})
         r = self.req("POST", "/api/settings", {"changes": {"typo_mode": "auto"}})[1]
         self.assertEqual(r["applied"], {"typo_mode": "auto"})
         self.assertEqual(self.app.cfg.typo_mode, "auto")

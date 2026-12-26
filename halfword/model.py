@@ -12,8 +12,10 @@ import heapq
 import math
 import os
 import json
+import logging
 import pickle
 import re
+import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from itertools import accumulate
@@ -22,8 +24,11 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from . import morph, typo
+from . import safefile as SF
 from . import rerank as RR
 from .layout import LayoutDetector, LayoutFix
+
+log = logging.getLogger("halfword.model")
 
 WORD_CH = r"0-9A-Za-zÀ-ÿА-Яа-яЁё"
 # адрес почты — одно слово: иначе «name@mail.com» учился как «name», «mail» и после имени подсказывался домен
@@ -229,6 +234,18 @@ TRIAL_WEIGHT = 0.1   # вес набора слова на испытатель�
 TRIAL_DAYS = 3       # столько разных дней набора — и слово своё
 
 
+LAST_COPY_S = 86400  # целую копию выученного обновлять раз в сутки
+
+
+def _milli(n: float) -> int:
+    return round(n * 1000)
+
+
+def _mass_of(base: float, own: int) -> float:
+    """Масса под префиксом: база и личные счёты (в тысячных) с их весом."""
+    return base + own * USER_WEIGHT / 1000
+
+
 class UserModel:
     """Счётчики набранного руками. Хранятся только счёты, не сырой текст."""
 
@@ -238,6 +255,7 @@ class UserModel:
         self.tri: dict[str, Counter] = defaultdict(Counter)
         self.case: dict[str, str] = {}
         self.decayed_at = 0.0
+        self.recovered = ""  # что сказать человеку, если файл оказался испорчен
         self.dirty = False
         self.version = 0  # растёт при каждой правке счётов: по нему предсказатель сбрасывает кэши
         self.changes: list[tuple[int, str | None, int]] = []  # (версия, слово, ±1); None — правка целиком
@@ -362,16 +380,44 @@ class UserModel:
         data = {"uni": self.uni, "bi": {k: dict(v) for k, v in self.bi.items()},
                 "tri": {k: dict(v) for k, v in self.tri.items()}, "case": self.case,
                 "decayed_at": self.decayed_at, "trial": self.trial}
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
+        text = json.dumps(data, ensure_ascii=False)
+        SF.write(path, text)
         self.dirty = False
+        last = SF.last_copy(path)
+        if not last.exists() or time.time() - last.stat().st_mtime > LAST_COPY_S:
+            SF.keep_last(path, text)
 
     @classmethod
-    def load(cls, path: Path) -> "UserModel":
+    def load(cls, path: Path, repair: bool = False) -> "UserModel":
+        """repair — файл испорчен: отложить его и взять последнюю целую копию (только сама программа при запуске)."""
+        if not repair:
+            return cls._parse(path)
+        if not path.exists():  # файл удалили, чтобы забыть набранное: копия не должна его вернуть
+            SF.last_copy(path).unlink(missing_ok=True)
+            return cls()
+        try:
+            return cls._parse(path)
+        except SF.BAD as e:
+            log.warning("user_model.json испорчен (%s)", type(e).__name__)
+        SF.set_aside(path)
+        try:
+            m = cls._parse(SF.last_copy(path))
+        except (OSError, *SF.BAD):
+            m = cls()
+        m.recovered = ("Файл выученных слов испорчен, " + ("взял последнюю целую копию." if m.uni else "начинаю заново.")
+                       + " Прежний файл: data/" + SF.broken_copy(path).name)
+        m.dirty = True
+        try:  # сразу на диск: упади программа до автосохранения, следующий запуск счёл бы файл удалённым и стёр копию
+            m.save(path)
+        except OSError:
+            log.exception("не записал восстановленный user_model.json")
+        return m
+
+    @classmethod
+    def _parse(cls, path: Path) -> "UserModel":
         m = cls()
         if path.exists():
-            d = json.loads(path.read_text(encoding="utf-8"))
+            d = SF.read_dict(path)
             m.uni = Counter(d.get("uni", {}))
             for k, v in d.get("bi", {}).items():
                 m.bi[k] = Counter(v)
@@ -415,6 +461,7 @@ class Predictor:
         self.min_conf_extra = 0.60    # продлить подсказку ещё словом
         self.min_support = 3          # сколько раз пара/тройка должна встретиться
         self.stem_cover = 0.50        # общая основа для вариантов с такой суммарной вероятностью (0.60 → 0.50, T-115)
+        self.stem_min_conf = 0.0      # T-098: общая основа своей модели не ниже этой уверенности (после поправки на массу)
         # продлить подсказку следующими словами: на стенде вредит (Tab вставляет хвост целиком, неверный — портит
         # весь показ), выключено; было 2 при min_conf_extra 0.6
         self.max_extra_words = 0
@@ -471,6 +518,12 @@ class Predictor:
         self.rr_margin = 0.05   # ... и на столько выше показанного
         self.rr_t_new = 0.4     # показать, когда обычная логика молчит
         self.rr_min_rest = 3    # ... если дописать не меньше стольких букв
+        # T-199: новая установка, своих текстов нет — показом управляют деревья для новичка (_fresh_pick)
+        self.rr_fresh = False
+        self.rr_last = None         # последнее решение решающей модели (слово, вероятность, порог, букв дописать) для песочницы
+        self.rr_fresh_t = 0.45      # показать вариант с вероятностью от стольких, если дописать rr_min_rest буквы
+        self.rr_fresh_step = 0.05   # ... и на столько меньше за каждую следующую букву
+        self.rr_fresh_max = 9       # ... до стольких букв: дальше порог не снижается
         self.rr_hist = RR.History()
         self._last_dist = None
         self._uni_top("")  # прогрев: самый дорогой запрос
@@ -503,9 +556,10 @@ class Predictor:
             return
         self._ckey, self._cver = key, u.version
         self._ukeys: list[str] | None = None  # личный словарь по алфавиту — для bisect, как у базы
-        self._upos: dict[str, int] = {}       # слово → место в счётчике (порядок сложения масс)
-        self._unext = 0
-        self._uent: dict[str, tuple] = {}     # префикс → (масса униграмм, личные слова по убыванию счёта, все ли)
+        # счёты в целых тысячных: сумма не зависит от порядка сложения, и её можно поправить, а не считать заново
+        self._umilli: dict[str, int] = {}
+        # префикс → (масса униграмм, личные слова по убыванию счёта, все ли, масса базы, личные счёты в тысячных)
+        self._uent: dict[str, tuple] = {}
         self._next_cache: dict[tuple, list[str]] = {}
 
     def _replay(self, u: UserModel) -> bool:
@@ -518,17 +572,20 @@ class Predictor:
 
     def _apply(self, w: str, delta: int):
         """Счёт слова w изменился на delta: поправить индекс и записи префиксов w."""
+        if self._ukeys is None:
+            return  # записей ещё нет
         u = self.user.uni
         n = u.get(w, 0)
-        new = delta > 0 and n == delta  # слово только что появилось — в конце счётчика
-        if self._ukeys is not None:
-            if n > 0 and w not in self._upos:
+        milli, was = _milli(n), self._umilli.get(w)
+        if n > 0:
+            if was is None:
                 bisect.insort(self._ukeys, w)
-                self._upos[w] = self._unext
-                self._unext += 1
-            elif n <= 0 and w in self._upos:
-                del self._ukeys[bisect.bisect_left(self._ukeys, w)]
-                del self._upos[w]
+            self._umilli[w] = milli
+        elif was is not None:
+            del self._ukeys[bisect.bisect_left(self._ukeys, w)]
+            del self._umilli[w]
+            milli = 0
+        diff = milli - (was or 0)
         eligible = not (w.startswith("<") or w in self.banned)
         key = lambda x: (-u[x], x)
         for i in range(len(w) + 1):
@@ -536,11 +593,8 @@ class Predictor:
             ent = self._uent.get(k)
             if ent is None:
                 continue
-            mass, lst, full = ent
-            if new:
-                mass += u[w] * USER_WEIGHT  # тот же шаг, что был бы последним в сумме по счётчику
-            else:
-                mass = self._user_mass(k)
+            _mass, lst, full, base, own = ent
+            own += diff
             if eligible:
                 if w in lst:
                     if delta < 0 and not full:
@@ -551,27 +605,18 @@ class Predictor:
                     lst = sorted(lst + [w], key=key)
                     if not full:
                         lst.pop()
-            self._uent[k] = (mass, lst, full)
-
-    def _user_mass(self, p: str) -> float:
-        lo, hi = self.base.prefix_range(p)
-        mass = float(self.base.cum[hi] - self.base.cum[lo])
-        u = self.user.uni
-        for w in self._user_words(p):  # тот же порядок сложения, что при переборе счётчика: масса совпадает до бита
-            mass += u[w] * USER_WEIGHT
-        return mass
+            self._uent[k] = (_mass_of(base, own), lst, full, base, own)
 
     def _user_words(self, p: str) -> list[str]:
-        """Личные слова под префиксом в порядке счётчика (без перебора всего словаря)."""
-        if not p:
-            return list(self.user.uni)
+        """Личные слова под префиксом (без перебора всего словаря)."""
         if self._ukeys is None:
             self._ukeys = sorted(self.user.uni)
-            self._upos = {w: i for i, w in enumerate(self.user.uni)}
-            self._unext = len(self._upos)
+            self._umilli = {w: _milli(n) for w, n in self.user.uni.items()}
+        if not p:
+            return self._ukeys
         lo = bisect.bisect_left(self._ukeys, p)
         hi = bisect.bisect_left(self._ukeys, p + "\uffff")
-        return sorted(self._ukeys[lo:hi], key=self._upos.__getitem__)
+        return self._ukeys[lo:hi]
 
     def _user_entry(self, p: str, need: int) -> tuple:
         """→ (масса униграмм под префиксом: база + личное, личные слова по убыванию счёта, список полный?).
@@ -581,15 +626,17 @@ class Predictor:
         if ent is not None and (ent[2] or len(ent[1]) >= need):
             return ent
         u = self.user.uni
-        mass = self._user_mass(p)
-        ok = [w for w in self._user_words(p) if not (w.startswith("<") or w in self.banned)]
+        words = self._user_words(p)
+        lo, hi = self.base.prefix_range(p)
+        base, own = float(self.base.cum[hi] - self.base.cum[lo]), sum(map(self._umilli.__getitem__, words))
+        ok = [w for w in words if not (w.startswith("<") or w in self.banned)]
         n = max(need, 64)
         key = lambda w: (-u[w], w)
         full = len(ok) <= n
         top = sorted(ok, key=key) if full else heapq.nsmallest(n, ok, key=key)
         if len(self._uent) > 2000:
             self._uent.clear()
-        ent = self._uent[p] = (mass, top, full)
+        ent = self._uent[p] = (_mass_of(base, own), top, full, base, own)
         return ent
 
     def _level(self, level: str, key: str, prefix: str) -> tuple[Counter, float]:
@@ -651,7 +698,7 @@ class Predictor:
         else:
             need = top + len(cand)  # с запасом: лидеры по счёту могут уже быть среди кандидатов
             while True:
-                _m, by_count, full = self._user_entry(p, need)
+                _m, by_count, full = self._user_entry(p, need)[:3]
                 extra = [w for w in by_count if w not in cand][:top]
                 if len(extra) >= top or full:
                     cand.update(extra)
@@ -791,6 +838,7 @@ class Predictor:
         """layout_text — текст для детектора раскладки, если он короче text (после «нижней границы»: что уже
         отменили или отклонили). Пустая строка — раскладку не проверять."""
         c2, c1, prefix, sent_start, ends_space = parse_context(text)
+        self.rr_last = None
         if prefix and self.snippets:
             s = self._snippet(text, prefix)
             if s:
@@ -824,7 +872,8 @@ class Predictor:
         if s is None and lex and not self.lex_before_pub:
             s = self._lex(prefix, sent_start)
         if self.rerank is not None and text.strip() and (s is None or (s.level in RR.LEVELS and not s.replace)):
-            s = self._rerank_pick(text, c2, c1, prefix, sent_start, s)
+            pick = self._fresh_pick if self.fresh_on() else self._rerank_pick
+            s = pick(text, c2, c1, prefix, sent_start, s)
         return s
 
     # --- решающая модель (T-086, D-060) ---
@@ -863,6 +912,7 @@ class Predictor:
             sc = [score(x) for x in X]
         j = max(range(len(sc)), key=sc.__getitem__)
         pj = 1.0 / (1.0 + math.exp(-sc[j]))
+        self.rr_last = (words[j], pj, self.rr_t_new if s is None else self.rr_t_rep, len(words[j]) - len(prefix))
         if s is not None:
             if X[j][24]:
                 return s
@@ -874,6 +924,29 @@ class Predictor:
             return None
         word = match_case(self.surface(words[j]), prefix, sent_start)
         return Suggestion(insert=word[len(prefix):], word=word, confidence=pj, level="rr", whole_word=True)
+
+    def fresh_on(self) -> bool:
+        """Деревья новой установки учились при пустой модели своих текстов и вместе с общей: без этого не их случай."""
+        return self.rr_fresh and self.lm is not None and self.pub is not None and not self.base.uni
+
+    def _fresh_pick(self, text: str, c2: str, c1: str, prefix: str, sent_start: bool,
+                    s: Suggestion | None) -> Suggestion | None:
+        """T-199: обычная логика только предлагает варианты, а показ решает вероятность самого вероятного. Порог тем
+        ниже, чем длиннее вставка: длинную выгодно предложить и при меньшей уверенности."""
+        words, X = RR.features(self, text, c2, c1, prefix, sent_start, s)
+        if not words:
+            return None
+        more = RR.fresh_cols(self, prefix, s)
+        sc = self.lm.fresh_score([x + more for x in X])
+        j = max(range(len(sc)), key=sc.__getitem__)
+        p = 1.0 / (1.0 + math.exp(-sc[j]))
+        rest = len(words[j]) - len(prefix)
+        need = self.rr_fresh_t - self.rr_fresh_step * max(0, min(rest, self.rr_fresh_max) - self.rr_min_rest)
+        self.rr_last = (words[j], p, need, rest)
+        if rest < self.rr_min_rest or p < need:
+            return None
+        word = match_case(self.pub.surface(words[j]), prefix, sent_start)  # большие буквы имён знает общая модель
+        return Suggestion(insert=word[len(prefix):], word=word, confidence=p, level="rr", whole_word=True)
 
     def _lex(self, prefix: str, sent_start: bool) -> Suggestion | None:
         """Дописать слово по частотному словарю языка: запасной уровень, когда все модели молчат."""
@@ -1008,6 +1081,8 @@ class Predictor:
             # T-121: редкое слово, не прошедшее порог целиком, показывается началом (без пробела: подойдёт и другая
             # форма), но уверенность честная — с той же поправкой на массу под префиксом
             cover *= self._last_m1 / (self._last_m1 + self.ev_prior)
+        if cover < self.stem_min_conf:
+            return None  # T-098: при малой истории основа по одному-двум словам чаще мимо
         return Suggestion(insert=stem[len(prefix):], word=stem, confidence=cover,
                           level="stem", whole_word=False)
 

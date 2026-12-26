@@ -44,6 +44,10 @@ TECH_SHAPES = (
 )
 # русский сленг в начале строки: «v,? gjpdjybv» → «мб, позвоним» (T-127); переводим только в кириллицу
 SLANG = frozenset("мб хз кст пжлст пж ок спс щас ща норм плз крч оч".split())
+# имена из кода и команды без гласных: их начало совпадает с русским словом («fcnt» = «асте», «pthr» = «зерк»), а в
+# английском словаре их нет. Посреди слова такие не переводим, ждём следующую букву или пробел (T-178), а законченное
+# переводим только вместе с соседом, который точно набран не в той раскладке
+CODE_NAMES = ("fcntl", "pthread", "pthreads", "gmtime", "cfg")
 EMAIL_LAT_RE = re.compile(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.([A-Za-z]{2,6})")
 URLISH_RE = re.compile(r"://|^www\.|@.*\.|[\\_]|\w/\w|\.(?:com|org|net|ru|io|py|js|json|md|txt|exe|html)\b", re.I)
 
@@ -372,9 +376,20 @@ class LayoutDetector:
                 t.status = "unsure"
         else:
             t.status = "unsure" if t.margin >= p.short_margin and conv_z > 0 else "right"
+        if t.status == "wrong" and to_cyr and core.lower() in CODE_NAMES:
+            t.status = "unsure"
+        if t.status == "wrong" and not to_cyr and self._own_part(core):
+            t.status = "right"
         if core.lower() in self.never:
             t.status, t.never = "right", True  # не трогать само; перевод для ручной клавиши посчитан
         return t
+
+    def _own_part(self, core: str) -> bool:
+        """«но-мга»: в кириллице через дефис есть частое русское слово, а в другой раскладке это не слово. Вторая часть
+        может быть любой: название, термин."""
+        return "-" in core and any(
+            len(x) >= 2 and self.ru.zipf(x) >= self.en.zipf(self.keys.convert(x, False)) + self.p.strong_margin
+            for x in core.lower().split("-"))
 
     def _tech(self, chunk: str) -> _Tok | None:
         """«ПшеРги» → GitHub, «ьфштюзн» → main.py, «ч86» → x86, «м2ю1ю3» → v2.1.3: кириллица, которая сама на
@@ -875,6 +890,8 @@ class LayoutDetector:
             return None
         if any(w.startswith(t.core.lower()) for w in self.never):
             return None  # начало слова из исключений: подождём целого
+        if t.to_cyr and any(w.startswith(t.core.lower()) for w in CODE_NAMES):
+            return None
         one = LayoutFix(erase=len(t.core), insert=t.conv_core, original=t.core, to_cyr=t.to_cyr, words=1,
                         margin=margin, auto=True, closed=False)
         # слова слева — те же правила, что у законченной цепочки: там они смотрят на closed

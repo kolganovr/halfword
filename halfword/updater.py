@@ -18,7 +18,6 @@ import ctypes
 import json
 import logging
 import os
-import shutil
 import subprocess
 import sys
 import threading
@@ -35,8 +34,10 @@ REPO = Path(__file__).resolve().parents[1]
 REMOTE_URL = "https://github.com/kolganovr/halfword.git"
 STATE_FILE = C.DATA_DIR / "update.json"
 NO_WINDOW = 0x08000000           # CREATE_NO_WINDOW
+MORPH = "pymorphy3>=2.0"         # то же, что в install.bat
 DETACHED = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
 IDLE_BEFORE_RESTART_S = 120      # автообновление ждёт, пока столько не печатали
+NET_RETRY_S = 600                # модель не скачалась из-за связи — снова через 10 минут
 VERIFY_S = 40                    # новая версия упала раньше — откат
 SMOKE = ("-X", "utf8", "-c", "import halfword.app, halfword.panel, halfword.updater")
 
@@ -77,6 +78,19 @@ def venv_python(windowed: bool = False) -> str:
     name = "pythonw.exe" if windowed else "python.exe"
     cand = exe.with_name(name)
     return str(cand if cand.exists() else exe)
+
+
+def pip_install(*args: str, cwd: Path = REPO):
+    """pip install в окружение программы; не вышло — UpdateError с последней строкой pip."""
+    try:
+        r = subprocess.run([venv_python(), "-m", "pip", "install", "--disable-pip-version-check", "-q", *args],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900,
+                           cwd=cwd, creationflags=NO_WINDOW)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise UpdateError(f"не поставились библиотеки: {e}") from e
+    if r.returncode:
+        tail = (r.stderr or r.stdout).strip().splitlines()
+        raise UpdateError("не поставились библиотеки: " + (tail[-1] if tail else f"код {r.returncode}"))
 
 
 class Git:
@@ -219,12 +233,14 @@ class Updater:
         if not self.pip or now is None or now == req_before:
             return
         log.info("requirements.txt изменился — ставлю библиотеки")
-        r = subprocess.run([venv_python(), "-m", "pip", "install", "--disable-pip-version-check", "-q", "-r", str(req)],
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900,
-                           cwd=self.repo, creationflags=NO_WINDOW)
-        if r.returncode:
-            tail = (r.stderr or r.stdout).strip().splitlines()
-            raise UpdateError("не поставились библиотеки: " + (tail[-1] if tail else f"код {r.returncode}"))
+        pip_install("-r", str(req), cwd=self.repo)
+
+    def install_morph(self):
+        """pymorphy3 для режима «только явные опечатки»: обычно его ставит install.bat, но обновлялись мимо него."""
+        if not self.pip:
+            raise UpdateError("установка библиотек выключена")
+        log.info("ставлю %s", MORPH)
+        pip_install(MORPH)
 
     def _smoke(self):
         if not self.smoke:
@@ -303,8 +319,13 @@ class Updater:
         return bool(getattr(cfg, "update_pub", True)) and missing \
             and not self.state.get("pub_failed_at", 0) > time.time() - 86400
 
-    def fetch_pub(self, dest: Path | None = None) -> Path:
-        """Скачать общую модель (sha256 сверяется). Сертификат не прошёл в Python (D-052) — через curl.exe."""
+    def _fetch_failed(self, key: str, e: Exception):
+        """Когда пробовать снова: файл не тот — через сутки, нет связи — через NET_RETRY_S."""
+        from . import setup_llm as S
+        self.state[key] = time.time() - (0 if isinstance(e, S.DamagedError) else 86400 - NET_RETRY_S)
+
+    def fetch_pub(self, dest: Path | None = None, progress=None) -> Path:
+        """Скачать общую модель (sha256 сверяется, обрыв и сертификат — забота setup_llm._download)."""
         from . import setup_llm as S
         url, sha, size = PUB_FILE
         dest = Path(dest or C.PUB_SMALL)
@@ -313,23 +334,11 @@ class Updater:
                 raise UpdateError("уже идёт: " + self.busy)
             self.busy = "pub"
         try:
-            try:
-                S._download(url, sha, size, dest, "общая модель", None)
-            except IOError as e:
-                if "повреждён" in str(e) or not shutil.which("curl.exe"):
-                    raise
-                log.info("загрузка общей модели через curl.exe (%s)", e)
-                part = dest.with_name(dest.name + ".part")
-                r = subprocess.run(["curl.exe", "-sSfL", "-C", "-", "-o", str(part), url], capture_output=True,
-                                   text=True, encoding="utf-8", errors="replace", timeout=1800, creationflags=NO_WINDOW)
-                if r.returncode or not part.exists() or part.stat().st_size != size or S._sha256(part) != sha:
-                    part.unlink(missing_ok=True)
-                    raise IOError("общая модель не скачалась: " + (r.stderr.strip() or "файл повреждён"))
-                part.replace(dest)
+            S._download(url, sha, size, dest, "общая модель", progress)
             self.state.pop("pub_failed_at", None)
             return dest
-        except (IOError, OSError) as e:
-            self.state["pub_failed_at"] = time.time()
+        except OSError as e:
+            self._fetch_failed("pub_failed_at", e)
             raise UpdateError(str(e))
         finally:
             self.busy = ""
@@ -344,7 +353,7 @@ class Updater:
         return bool(getattr(cfg, "update_pub", True)) and bool(getattr(cfg, "lm", True)) and missing \
             and not self.state.get("lm_failed_at", 0) > time.time() - 86400
 
-    def fetch_lm(self, home: Path | None = None) -> Path:
+    def fetch_lm(self, home: Path | None = None, progress=None) -> Path:
         """Скачать hwlm.dll и веса сети (sha256 сверяется), как общую модель; старые веса small (lm_s.hwl) удалить."""
         from . import lm as L
         from . import setup_llm as S
@@ -358,24 +367,12 @@ class Updater:
                 dest = home / name
                 if dest.exists() and dest.stat().st_size == size and S._sha256(dest) == sha:
                     continue
-                try:
-                    S._download(url, sha, size, dest, "языковая модель", None)
-                except IOError as e:
-                    if "повреждён" in str(e) or not shutil.which("curl.exe"):
-                        raise
-                    part = dest.with_name(dest.name + ".part")
-                    r = subprocess.run(["curl.exe", "-sSfL", "-C", "-", "-o", str(part), url], capture_output=True,
-                                       text=True, encoding="utf-8", errors="replace", timeout=1800,
-                                       creationflags=NO_WINDOW)
-                    if r.returncode or not part.exists() or part.stat().st_size != size or S._sha256(part) != sha:
-                        part.unlink(missing_ok=True)
-                        raise IOError("языковая модель не скачалась: " + (r.stderr.strip() or "файл повреждён"))
-                    part.replace(dest)
+                S._download(url, sha, size, dest, "языковая модель", progress)
             (home / "lm_s.hwl").unlink(missing_ok=True)  # lm-1: веса small, с lm-2 не нужны
             self.state.pop("lm_failed_at", None)
             return home
-        except (IOError, OSError) as e:
-            self.state["lm_failed_at"] = time.time()
+        except OSError as e:
+            self._fetch_failed("lm_failed_at", e)
             raise UpdateError(str(e))
         finally:
             self.busy = ""
@@ -429,7 +426,8 @@ def spawn_relaunch(pid: int, verify: bool, open_panel: bool = False):
 
 
 def _start_app(open_panel: bool = False) -> subprocess.Popen:
-    env = {**os.environ, **({"HALFWORD_OPEN_PANEL": "1"} if open_panel else {})}
+    # HALFWORD_QUIET: упала при старте — без окна с ошибкой, оно держало бы процесс, а relaunch ждёт выхода для отката
+    env = {**os.environ, "HALFWORD_QUIET": "1", **({"HALFWORD_OPEN_PANEL": "1"} if open_panel else {})}
     return subprocess.Popen([venv_python(windowed=True), "-X", "utf8", "-m", "halfword", "run"], cwd=REPO, env=env,
                             creationflags=DETACHED | NO_WINDOW, close_fds=True)
 

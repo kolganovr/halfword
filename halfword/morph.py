@@ -37,6 +37,16 @@ def available() -> bool:
     return _OK
 
 
+def refresh():
+    """Модуль поставили, пока программа работает: забыть, что его не было."""
+    global _OK
+    importlib.invalidate_caches()
+    _OK = None
+    from . import phrase  # здесь, а не сверху: phrase сам импортирует этот модуль
+    for f in (parses, compat, is_word, phrase.forms):
+        f.cache_clear()
+
+
 def _ma():
     global _MA
     if _MA is None:

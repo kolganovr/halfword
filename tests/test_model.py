@@ -91,6 +91,54 @@ class ModelTest(unittest.TestCase):
             a, b = p.suggest(text), fresh.suggest(text)
             self.assertEqual(a and (a.insert, a.confidence), b and (b.insert, b.confidence), (i, text))
 
+    def test_learning_one_word_does_not_reread_whole_vocabulary(self):
+        """После каждого слова правятся записи его префиксов, а не суммируется заново весь личный словарь."""
+        from collections import Counter
+
+        class Reads(Counter):
+            n = 0
+
+            def __getitem__(self, w):
+                Reads.n += 1
+                return super().__getitem__(w)
+        letters = "абвгдежзик"
+        words = ["слово" + a + b + c for a in letters for b in letters for c in letters]
+        u = UserModel()
+        for w in words:
+            u.learn("<s>", "<s>", w)
+        u.uni = Reads(u.uni)
+        p = Predictor(BaseModel.train(CORPUS), u)
+        p.suggest("как сло"), p.suggest("как ")
+        Reads.n = 0
+        for w in words[:20]:
+            u.learn("<s>", "как", w)
+            p.suggest("как сло"), p.suggest("как ")
+        self.assertLess(Reads.n / 20, len(words))
+
+    def test_incremental_mass_is_exact_with_fractional_counts(self):
+        """Дробные счёты (забывание, испытательный срок): пополняемая масса та же до бита, что посчитанная заново."""
+        import random
+        rng = random.Random(5)
+        words = ["дела", "делишки", "делать", "дом", "домой", "кот", "котик", "котёнок"]
+        u = UserModel()
+        u.suspect = lambda w: w in ("делишки", "котёнок")
+        for w in words[:6]:
+            u.uni[w] = round(rng.uniform(0.3, 9), 3)
+        p = Predictor(BaseModel.train(CORPUS), u)
+        for i in range(600):
+            w, r = rng.choice(words), rng.random()
+            if r < 0.6:
+                u.learn("<s>", rng.choice(words), w)
+            elif r < 0.9:
+                u.unlearn("<s>", rng.choice(words), w)
+            else:
+                u.confirm(w)
+            fresh = Predictor(p.base, u)
+            for q in (p, fresh):
+                q._caches()
+            for k in ("", "д", "дел", "ко", "кот"):
+                self.assertEqual(p._user_entry(k, 10)[:3], fresh._user_entry(k, 10)[:3], (i, k))
+
     def test_case_from_user_typing(self):
         """Разовый капс частого слова не делает подсказки капсом; набор строчными стирает запомненную форму."""
         p = Predictor(BaseModel.train(["ну как дела"] * 25), UserModel())

@@ -80,6 +80,7 @@ class AppFixesTest(unittest.TestCase):
         self.me = make_app(Path(self.tmp.name))
         self.me.cfg.context_read_chars = 1500
         self.me._handle("char", "x")  # фиксирует активное окно
+        self.me.exe = "notepad.exe"   # а не то, что открыто на машине: в терминале сверка с полем другая
         self.me._reset_buf()
         self.me.pending_reload = False
 
@@ -114,6 +115,58 @@ class AppFixesTest(unittest.TestCase):
         me._sync_field()
         me._handle("char", "п")  # событие, которое поле уже показало
         self.assertEqual(me.buf, "у меня воп")
+
+    def chat_after_enter(self, before: str, lines: list[str]):
+        """Поле-чат: Enter отправил прошлое сообщение, перед полем в чтении стоит текст страницы (before)."""
+        me = self.me
+        me.exe = "chrome.exe"
+        for ch in lines[0]:
+            me._handle("char", ch)
+        me._handle("enter")
+        me.need_check = False
+        shown = [""]
+        me.caret = SimpleNamespace(is_password=lambda h: False, text_before_caret=lambda n: before + shown[0])
+        return me, shown
+
+    def test_new_line_field_ahead_with_page_text_before(self):
+        """После Enter поле показывает букву, событие которой ещё в очереди: буква не удваивается, сверка жива."""
+        me, shown = self.chat_after_enter("Заголовок страницы\n", ["тест"])
+        word = "ghbdtn"
+        for i, ch in enumerate(word):
+            me._handle("char", ch)
+            shown[0] = word[:i + 2]     # поле опережает буфер на одну букву
+            me._sync_field()
+            self.assertEqual(me.buf.rsplit("\n", 1)[-1], word[:i + 1])
+        self.assertTrue(me.sync_ok)
+        self.assertEqual(me.sync_miss, 0)
+
+    def test_new_line_field_behind_with_page_text_before(self):
+        me, shown = self.chat_after_enter("Заголовок страницы\n", ["тест"])
+        word = "ghbdtn"
+        for i, ch in enumerate(word):
+            me._handle("char", ch)
+            shown[0] = word[:i]         # поле отстаёт на одну букву
+            me._sync_field()
+            self.assertEqual(me.buf.rsplit("\n", 1)[-1], word[:i + 1])
+        self.assertEqual(me.sync_miss, 0)
+
+    def test_new_line_wrong_layout_still_resynced(self):
+        me, shown = self.chat_after_enter("Заголовок страницы\n", ["тест"])
+        for ch in "ащк":
+            me._handle("char", ch)
+        shown[0] = "for"
+        me._sync_field()
+        self.assertEqual(me.buf, "Заголовок страницы\nfor")
+
+    def test_merge_drops_letters_whose_events_are_queued(self):
+        """Буфер уже испорчен, поле впереди набранного: лишние буквы поля придут событиями, их не берём."""
+        self.assertEqual(A.field_merge("ghbbd", "x\nghbdt", 3, "ghbd"), "x\nghbd")
+        self.assertEqual(A.field_merge("ghbbd", "x\nghbd", 3, "ghbd"), "x\nghbd")
+        self.assertEqual(A.field_merge("zz", "текст поля", 3, "я"), "текст поля")   # одной буквы мало
+        self.assertEqual(A.field_merge("ащк", "for", 3, "ащк"), "for")
+        # пробел перед лишней буквой тоже ещё в очереди: остался бы, слово закрылось бы двумя пробелами
+        self.assertEqual(A.field_merge("слоово", "слово п", 3, "слово"), "слово")
+        self.assertEqual(A.field_merge("слоово ", "слово п", 3, "слово "), "слово ")
 
     def test_reload_after_click_takes_field_and_lagging_char(self):
         me = self.me
